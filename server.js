@@ -1600,6 +1600,12 @@ function countStructuralSeparators(chunk, state) {
  *   without this a browser may disregard `application/json` and re-interpret the body
  *   as a type of its own choosing.
  *
+ * Both of those header names are additions: the governing specification names neither,
+ * and it fixes the response surface. They are set anyway, on the security grounds above,
+ * and the addition is stated here and in README.md rather than left to be discovered -
+ * keeping them is a decision for whoever owns that contract to ratify or reverse, and
+ * removing them reintroduces the two exposures described.
+ *
  * **One documented exception, and it is not reachable from here.** Node's own
  * `requestTimeout`, and the `headersTimeout` it derives from that value, are enforced by
  * the HTTP layer below this function: when either expires, Node writes a minimal
@@ -1656,6 +1662,14 @@ function sendJson(res, statusCode, payload) {
  * coarse pre-filter that allows a separator of slack and does not distinguish array
  * elements from object members; the authoritative check is the array-length test in
  * {@link handlePostAddresses}.
+ *
+ * The pre-filter is deliberately **not** scoped per route. This reader serves every JSON
+ * endpoint, so a `POST /api/address` body is bounded by the same batch-shaped ceiling as
+ * a batch is, and a single-address request carrying more separators than that ceiling
+ * allows is refused with the batch limit's message even though the endpoint takes one
+ * address. One reader with one bound is the property that can be read and audited in a
+ * single place, and the specification names no per-request size limit that a narrower
+ * per-route bound would be implementing.
  *
  * There is no byte ceiling, because the specification limits a request by items and rows
  * and names no size in bytes. What bounds the read is the specified 30-second
@@ -1823,9 +1837,12 @@ function readHeaderParameters(value) {
  * Extracts the CSV text from a `multipart/form-data` body.
  *
  * Parts without a `filename` attribute are form fields rather than uploads and
- * are skipped. Exactly one file part is accepted, and it is required to be a CSV,
- * identified by a `.csv` filename or a `text/csv` part media type; anything else is a
- * media-type failure rather than a parse failure, so it is reported as 415.
+ * are skipped; the attribute is recognized in both its quoted-string and its bare
+ * RFC 2045 `token` spelling, so a client that sends `filename=data.csv` unquoted is
+ * understood as having sent a file. Exactly one file part is accepted, and it is
+ * required to be a CSV, identified by a `.csv` filename or a `text/csv` part media
+ * type; anything else is a media-type failure rather than a parse failure, so it is
+ * reported as 415.
  *
  * **The framing is validated rather than searched, which is the substance of this
  * function.** An earlier form located parts by scanning the whole body for the
@@ -2050,7 +2067,14 @@ function parseMultipartCsv(body, contentType) {
       throw rejectFraming('multipart/form-data body contains a part with no Content-Disposition header.');
     }
 
-    const filename = /filename\s*=\s*"([^"]*)"/i.exec(partHeaders)?.[1] ?? '';
+    // Both legal spellings of the parameter are recognized: the quoted-string form every
+    // common client sends, and the bare RFC 2045 `token` form, which is equally valid.
+    // Accepting only the quoted form would classify `filename=data.csv` as a form field,
+    // and the upload would then be refused as carrying no file part at all - a 415 whose
+    // message points the sender at the wrong problem. The token alphabet is RFC 2045's:
+    // any US-ASCII character except space, controls, and tspecials.
+    const filenameMatch = /filename\s*=\s*(?:"([^"]*)"|([!#$%&'*+\-.^_`|~0-9A-Za-z]+))/i.exec(partHeaders);
+    const filename = filenameMatch?.[1] ?? filenameMatch?.[2] ?? '';
 
     if (filename !== '') {
       if (csvText !== null) {
@@ -2124,6 +2148,8 @@ function parseMultipartCsv(body, contentType) {
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
  * // Content-Length: 410
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * //
  * // {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
  * //  "parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},
@@ -2190,6 +2216,8 @@ async function handlePostAddress(req, res, operation) {
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
  * // Content-Length: 846
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * //
  * // {"total":2,"succeeded":1,"failed":1,"results":[
  * //   {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
@@ -2307,6 +2335,8 @@ async function handlePostAddresses(req, res, operation) {
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
  * // Content-Length: 471
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * //
  * // {"total":1,"succeeded":1,"failed":0,"results":[
  * //   {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
@@ -2315,15 +2345,18 @@ async function handlePostAddresses(req, res, operation) {
  * //    "geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},
  * //    "errors":[]}],"errors":[]}
  * @example
- * // The bundled 50-record dataset. Only the headers are shown, because the body is
+ * // The bundled 50-record dataset. Only the headers are shown here, because the body is
  * // one AddressResult per row: `total` is 50, `succeeded` 49 and `failed` 1, and the
  * // single entry in `errors` is row_index 28, "6072 Possum Run Rd ,Bellville,OH,
  * // 44813-9196", which Census reports as geocoding_no_match. README.md, section
- * // POST /api/upload, reproduces the whole body.
+ * // POST /api/upload, reproduces the whole 21362-byte body verbatim.
  * // curl -s -i -X POST http://localhost:8000/api/upload \
  * //   -F 'file=@geoaddress-50-csv.csv;type=text/csv'
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
+ * // Content-Length: 21362
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * @see Technical Specification 2.1 F-001, 6.3.2.5, 6.3.3.4
  */
 async function handlePostUpload(req, res, operation) {
@@ -2432,6 +2465,10 @@ async function handlePostUpload(req, res, operation) {
  * // curl -s -i http://localhost:8000/health
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
+ * // Content-Length: 15
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
+ * //
  * // {"status":"ok"}
  * @see Technical Specification 6.3.5.3
  */
@@ -2477,6 +2514,8 @@ function handleGetHealth(req, res) {
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
  * // Content-Length: 59
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * //
  * // {"status":"ready","provider":"census","dataset_records":50}
  * @see Technical Specification 6.3.5.3, 6.3.4.3
@@ -3646,9 +3685,9 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
  * answered `ZERO_RESULTS`.
  * @throws {Error} With `errorType` `geocoding_error` and `retryable` false when
  * `GOOGLE_MAPS_API_KEY` is not set; otherwise when the request times out, the
- * provider answers with a non-2xx status, its payload reports a status other than
- * `OK` or `ZERO_RESULTS`, or the result lacks finite `geometry.location`
- * coordinates.
+ * provider answers with a non-2xx status, its body is not a JSON object, its payload
+ * reports a status other than `OK` or `ZERO_RESULTS`, or the result lacks finite
+ * `geometry.location` coordinates.
  * @example
  * // With GOOGLE_MAPS_API_KEY set in the process environment. The coordinates and the
  * // grade depend on the answer for the address, so they are not reproduced here:
@@ -3677,6 +3716,16 @@ async function geocodeWithGoogle(query, timeoutMs, signal) {
 
   // The status is reported without the request URL, which carries the API key.
   const payload = await readProviderJson(response, 'google', signal);
+
+  // The container is checked before `payload.status` is read, exactly as the other three
+  // adapters check theirs. A 200 answer carrying `application/json` and a body of
+  // literal `null` parses to `null`, and dereferencing that would raise a TypeError from
+  // inside this adapter instead of the classified provider error a caller can act on:
+  // `geocodeAddress` would report the provider as unavailable rather than naming the
+  // malformed payload that actually occurred.
+  if (payload === null || typeof payload !== 'object') {
+    throw createProviderError('google', 'malformed_payload', 'google answered with a body that is not an object.');
+  }
 
   if (payload.status === 'ZERO_RESULTS') {
     return null;

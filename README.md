@@ -174,10 +174,12 @@ Two disclosures are the reason, and both land squarely on code paths this servic
 
 | Advisory | Rating | Fixed in | Why it matters *here* |
 |----------|--------|----------|-----------------------|
-| **CVE-2026-21717** — V8 hashes integer-like strings to their numeric value, so hash collisions in V8's internal string table are predictable. Crafted input forces mass collisions and degrades the process. Disclosed in the March 24, 2026 security releases. | Medium | **24.14.1** | The documented trigger is an HTTP handler that calls `JSON.parse()` on a request body. That is exactly what `readJsonBody` does, on unauthenticated input, for `POST /api/address` and `POST /api/addresses`. The published guidance is explicit that edge rate limiting does **not** fully mitigate it, because a small number of large crafted payloads suffices — so this service's 1 MiB body ceiling and 1000-address limit reduce the blast radius but do not close the hole. Only the patched runtime does. |
+| **CVE-2026-21717** — V8 hashes integer-like strings to their numeric value, so hash collisions in V8's internal string table are predictable. Crafted input forces mass collisions and degrades the process. Disclosed in the March 24, 2026 security releases. | Medium | **24.14.1** | The documented trigger is an HTTP handler that calls `JSON.parse()` on a request body. That is exactly what `readJsonBody` does, on unauthenticated input, for `POST /api/address` and `POST /api/addresses`. The published guidance is explicit that edge rate limiting does **not** fully mitigate it, because a small number of large crafted payloads suffices — and this service imposes **no inbound body-size limit of its own** ([Request limits](#request-limits)), so its 1000-address limit reduces the blast radius but does not close the hole. Only the patched runtime does, and an edge body-size limit is a deployment prerequisite here rather than an optimization ([Mandatory edge controls](#mandatory-edge-controls), row 3). |
 | **The July 29, 2026 security releases** — 11 CVEs, three rated High. Two are HTTP/2 flaws (retained header blocks evading `maxSessionMemory`, and a heap use-after-free); one is a Permission Model escape. The batch also fixed HTTP header-count handling in which Node.js could omit headers beyond `maxHeadersCount` from `req.headers` and `req.rawHeaders` while still using them internally for message framing — a request-desynchronization hazard for forwarding proxies. | up to High | **24.18.1** | This service is designed to run behind a reverse proxy (see [TLS termination](#tls-termination)), which is precisely the topology the header-framing desync affects. Anything below 24.18.1 carries it. |
 
-Node.js **24.19.0** is the current patched Active LTS release and is the version this documentation was written and measured against. Because `24.19.0 > 24.18.1 > 24.14.1`, it carries both sets of fixes.
+Node.js **24.19.0** is the current patched Active LTS release, the version this documentation was written against, and the runtime **every executed request and response shown in this document was captured on**. Because `24.19.0 > 24.18.1 > 24.14.1`, it carries both sets of fixes.
+
+Two tables in this document were **not** produced on it, and each says so where it appears: the hostile-payload table in [Request limits](#request-limits) and the per-request cost table in [Resource envelope](#resource-envelope) are heap measurements taken on **Node 22**. They are labelled rather than silently mixed in, because a memory figure belongs to the runtime that produced it — V8's allocation and collection behavior differs across major versions, so read those two as the runtime they name and treat them as indicative rather than exact on 24.19.0. Every other measured figure here — response sizes, status codes, timings, bodies — comes from 24.19.0.
 
 One nearby advisory that does **not** apply, stated so you do not have to guess: the July batch fixed a `dns.resolveAny()` abort on replies carrying more than 256 A records. This service never calls `resolveAny`, and in fact performs no DNS resolution of its own at all — it imports `node:http`, `node:fs`, `node:path` and `node:url` only, and leaves name resolution to `fetch` — so that specific issue is not reachable through this code. Upgrade anyway for the other ten.
 
@@ -285,7 +287,7 @@ Content-Type: application/json
 Content-Length: 15
 Cache-Control: no-store
 X-Content-Type-Options: nosniff
-Date: Thu, 06 Aug 2026 18:23:52 GMT
+Date: Thu, 06 Aug 2026 21:40:21 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 
@@ -430,6 +432,8 @@ Every response written by the application carries these four, on every status co
 
 *Source: `server.js` `sendJson`.*
 
+**Two of those four are additions, and that is stated rather than glossed.** `Content-Type` and `Content-Length` describe the body and are implied by the response contract. `Cache-Control` and `X-Content-Type-Options` are **not named anywhere in the governing specification** — they were added on the security grounds given in the table, and they widen the response surface the specification fixes. They are documented here, in `server.js` `sendJson`, and in the Nginx listing under [TLS termination](#tls-termination) precisely so the addition is visible to whoever owns that contract: keeping them is a deliberate decision to be ratified or reversed by a specification amendment, not an implementation detail. Removing them would reintroduce the two exposures the table describes, so nothing in this repository removes them silently.
+
 **The one response the application does not write.** The service passes one transport setting, `requestTimeout` 30000 ms, and Node derives `headersTimeout` from it, so both read 30000 ms on the created server. Node's HTTP layer enforces them itself, and when either expires it emits a minimal `408 Request Timeout` and closes the socket. That response bypasses `sendJson` entirely, so it is **not JSON, does not carry `Content-Type: application/json`, and does not carry either header above** — and `408` is outside the documented `200`/`400`/`413`/`415`/`500` catalogue. It is reachable only by a client that fails to finish sending its request; see [The timeout interaction to know about](#the-timeout-interaction-to-know-about). Intercepting it would mean abandoning Node's own timeout enforcement and re-implementing it, so the exception is documented instead. This is one of the reasons the headers a deployment relies on should also be asserted at the proxy in front — see [TLS termination](#tls-termination).
 
 ### Request lifecycle
@@ -443,7 +447,7 @@ sequenceDiagram
     participant sendJson
 
     Client->>routeRequest: POST /api/address {"address": "..."}
-    routeRequest->>routeRequest: match method and pathname
+    routeRequest->>routeRequest: compare method and raw target byte for byte
     routeRequest->>processAddress: raw_value, row_index 0
     processAddress->>processAddress: parseAddress (F-004)
     processAddress->>processAddress: validateAddress (F-005)
@@ -456,6 +460,8 @@ sequenceDiagram
 ```
 
 *Source: Technical Specification §7.2.3.*
+
+<a id="post-apiaddress"></a>
 
 ### `POST /api/address`
 
@@ -480,6 +486,8 @@ Real response body:
 ```json
 {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]}
 ```
+
+<a id="post-apiaddresses"></a>
 
 ### `POST /api/addresses`
 
@@ -545,6 +553,8 @@ stateDiagram-v2
 
 *Source: Technical Specification §6.3.3.3.*
 
+<a id="post-apiupload"></a>
+
 ### `POST /api/upload`
 
 Processes a CSV file.
@@ -562,7 +572,7 @@ curl -s -i -X POST http://localhost:8000/api/upload \
   -F 'file=@geoaddress-50-csv.csv'
 ```
 
-Real response headers. Fifty sequential Census round trips took 7.4 seconds, about 147 ms per address:
+Real response headers. Fifty sequential Census round trips took 6.9 seconds, about 138 ms per address:
 
 ```http
 HTTP/1.1 200 OK
@@ -570,24 +580,18 @@ Content-Type: application/json
 Content-Length: 21362
 Cache-Control: no-store
 X-Content-Type-Options: nosniff
-Date: Thu, 06 Aug 2026 18:24:00 GMT
+Date: Thu, 06 Aug 2026 21:40:29 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 ```
 
-**The body is summarised here rather than reproduced, deliberately.** It is 21362 bytes containing all fifty street addresses paired with the precise coordinates the geocoder returned for them. Those pairs are location data about identifiable premises, and printing them here would publish a geocoded address list in this repository and in the generated HTML — data the source CSV does not contain, since it holds no coordinates. Documentation is not a good reason to create that, so what follows is the response's aggregate shape with the per-item array elided:
+Real response body — all 21362 bytes of it, on one line, exactly as it arrives on the wire. Nothing is elided or reformatted, so what you read here is what the endpoint returns for this repository's own dataset. Note what publishing it means: it pairs each of the fifty addresses **already committed** in `geoaddress-50-csv.csv` with the coordinates Census returned for that address, and the coordinate pairing is not in the CSV. If your fork cannot publish that pairing, this block is the one to remove — the aggregate table below it carries everything the example demonstrates.
 
 ```json
-{
-  "total": 50,
-  "succeeded": 49,
-  "failed": 1,
-  "results": [ "… 50 AddressResult objects, one per data row, in file order — elided …" ],
-  "errors": [ "… 1 ProcessingError — elided …" ]
-}
+{"total":50,"succeeded":49,"failed":1,"results":[{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":1,"raw_value":"1415 S Lexington Springmill Rd ,Mansfield,OH, 44903-9422","parsed":{"street":"1415 S Lexington Springmill Rd","city":"Mansfield","state":"OH","zip":"44903-9422"},"normalized":{"street_norm":"1415 S LEXINGTON SPRINGMILL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9422"},"geocode":{"latitude":40.718352265865,"longitude":-82.582982614089,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":2,"raw_value":"2713 Lexington Steam Corners Rd ,Mansfield,OH, 44904-9621","parsed":{"street":"2713 Lexington Steam Corners Rd","city":"Mansfield","state":"OH","zip":"44904-9621"},"normalized":{"street_norm":"2713 LEXINGTON STEAM CORNERS RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9621"},"geocode":{"latitude":40.680398768592,"longitude":-82.610368636167,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":3,"raw_value":"1550 Graham Rd ,Mansfield,OH, 44903-7764","parsed":{"street":"1550 Graham Rd","city":"Mansfield","state":"OH","zip":"44903-7764"},"normalized":{"street_norm":"1550 GRAHAM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7764"},"geocode":{"latitude":40.715947298412,"longitude":-82.59910243121,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":4,"raw_value":"1580 Graham Rd ,Mansfield,OH, 44903-7764","parsed":{"street":"1580 Graham Rd","city":"Mansfield","state":"OH","zip":"44903-7764"},"normalized":{"street_norm":"1580 GRAHAM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7764"},"geocode":{"latitude":40.714949122935,"longitude":-82.599087922928,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":5,"raw_value":"3550 Lindsey Rd ,Mansfield,OH, 44904-9717","parsed":{"street":"3550 Lindsey Rd","city":"Mansfield","state":"OH","zip":"44904-9717"},"normalized":{"street_norm":"3550 LINDSEY RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9717"},"geocode":{"latitude":40.660204984968,"longitude":-82.602206395763,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":6,"raw_value":"1395 Charolais Dr ,Mansfield,OH, 44903-6931","parsed":{"street":"1395 Charolais Dr","city":"Mansfield","state":"OH","zip":"44903-6931"},"normalized":{"street_norm":"1395 CHAROLAIS DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"6931"},"geocode":{"latitude":40.719927317977,"longitude":-82.629709831709,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":7,"raw_value":"2960 LEXINGTON STEAM CORNERS RD ,LEXINGTON,OH, 44904","parsed":{"street":"2960 LEXINGTON STEAM CORNERS RD","city":"LEXINGTON","state":"OH","zip":"44904"},"normalized":{"street_norm":"2960 LEXINGTON STEAM CORNERS RD","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":null},"geocode":{"latitude":40.680562399266,"longitude":-82.617624780582,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":8,"raw_value":"1524 Wittmer Rd ,Mansfield,OH, 44903-9431","parsed":{"street":"1524 Wittmer Rd","city":"Mansfield","state":"OH","zip":"44903-9431"},"normalized":{"street_norm":"1524 WITTMER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9431"},"geocode":{"latitude":40.717727955536,"longitude":-82.625076489989,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":9,"raw_value":"1492 Wittmer Rd ,Mansfield,OH, 44903-9431","parsed":{"street":"1492 Wittmer Rd","city":"Mansfield","state":"OH","zip":"44903-9431"},"normalized":{"street_norm":"1492 WITTMER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9431"},"geocode":{"latitude":40.718429039181,"longitude":-82.625282514381,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":10,"raw_value":"2550 Ellen Ave ,Mansfield,OH, 44904-1413","parsed":{"street":"2550 Ellen Ave","city":"Mansfield","state":"OH","zip":"44904-1413"},"normalized":{"street_norm":"2550 ELLEN AVE","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1413"},"geocode":{"latitude":40.693883701719,"longitude":-82.575293254752,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":11,"raw_value":"179 Delaware Ave ,Mansfield,OH, 44904-1212","parsed":{"street":"179 Delaware Ave","city":"Mansfield","state":"OH","zip":"44904-1212"},"normalized":{"street_norm":"179 DELAWARE AVE","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1212"},"geocode":{"latitude":40.67509110495,"longitude":-82.58898073473,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":12,"raw_value":"189 Frederick St ,Lexington,OH, 44904-9800","parsed":{"street":"189 Frederick St","city":"Lexington","state":"OH","zip":"44904-9800"},"normalized":{"street_norm":"189 FREDERICK ST","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":"9800"},"geocode":{"latitude":40.674084358525,"longitude":-82.583078650857,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":13,"raw_value":"196 Mohican Trl ,Mansfield,OH, 44904-1029","parsed":{"street":"196 Mohican Trl","city":"Mansfield","state":"OH","zip":"44904-1029"},"normalized":{"street_norm":"196 MOHICAN TRL","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1029"},"geocode":{"latitude":40.690010075764,"longitude":-82.591258161349,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":14,"raw_value":"290 Oxford Rd ,Mansfield,OH, 44904-1039","parsed":{"street":"290 Oxford Rd","city":"Mansfield","state":"OH","zip":"44904-1039"},"normalized":{"street_norm":"290 OXFORD RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1039"},"geocode":{"latitude":40.68795726144,"longitude":-82.595950331998,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":15,"raw_value":"26 Church St E ,Mansfield,OH, 44904-1206","parsed":{"street":"26 Church St E","city":"Mansfield","state":"OH","zip":"44904-1206"},"normalized":{"street_norm":"26 CHURCH ST E","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1206"},"geocode":{"latitude":40.67774415897,"longitude":-82.581964032482,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":16,"raw_value":"180 Hanover Rd ,Mansfield,OH, 44904-1023","parsed":{"street":"180 Hanover Rd","city":"Mansfield","state":"OH","zip":"44904-1023"},"normalized":{"street_norm":"180 HANOVER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1023"},"geocode":{"latitude":40.68462115642,"longitude":-82.590728971484,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":17,"raw_value":"100 Lakewood Dr ,Mansfield,OH, 44904-1348","parsed":{"street":"100 Lakewood Dr","city":"Mansfield","state":"OH","zip":"44904-1348"},"normalized":{"street_norm":"100 LAKEWOOD DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1348"},"geocode":{"latitude":40.676850308734,"longitude":-82.57318592211,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":18,"raw_value":"64 E Main St ,Lexington,OH, 44904-1264","parsed":{"street":"64 E Main St","city":"Lexington","state":"OH","zip":"44904-1264"},"normalized":{"street_norm":"64 E MAIN ST","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":"1264"},"geocode":{"latitude":40.678566806509,"longitude":-82.580723683413,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":19,"raw_value":"176 Darby Dr ,Mansfield,OH, 44904-1061","parsed":{"street":"176 Darby Dr","city":"Mansfield","state":"OH","zip":"44904-1061"},"normalized":{"street_norm":"176 DARBY DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1061"},"geocode":{"latitude":40.687605229141,"longitude":-82.596879804907,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":20,"raw_value":"97 STATE ST ,MANSFIELD,OH, 44907","parsed":{"street":"97 STATE ST","city":"MANSFIELD","state":"OH","zip":"44907"},"normalized":{"street_norm":"97 STATE ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44907","zip4":null},"geocode":{"latitude":40.744012382624,"longitude":-82.513814989927,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":21,"raw_value":"171 Hanover Rd ,Mansfield,OH, 44904-1022","parsed":{"street":"171 Hanover Rd","city":"Mansfield","state":"OH","zip":"44904-1022"},"normalized":{"street_norm":"171 HANOVER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1022"},"geocode":{"latitude":40.6845193405,"longitude":-82.590525994065,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":22,"raw_value":"91 Frederick St ,Mansfield,OH, 44904-1218","parsed":{"street":"91 Frederick St","city":"Mansfield","state":"OH","zip":"44904-1218"},"normalized":{"street_norm":"91 FREDERICK ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1218"},"geocode":{"latitude":40.676389216762,"longitude":-82.582936273462,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":23,"raw_value":"42 State St ,Mansfield,OH, 44907-1346","parsed":{"street":"42 State St","city":"Mansfield","state":"OH","zip":"44907-1346"},"normalized":{"street_norm":"42 STATE ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44907","zip4":"1346"},"geocode":{"latitude":40.743894061219,"longitude":-82.514955996933,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":24,"raw_value":"6362 Bunkerhill South Rd ,Butler,OH, 44822-9654","parsed":{"street":"6362 Bunkerhill South Rd","city":"Butler","state":"OH","zip":"44822-9654"},"normalized":{"street_norm":"6362 BUNKERHILL SOUTH RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9654"},"geocode":{"latitude":40.585635579965,"longitude":-82.367544643212,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":25,"raw_value":"6639 Hay Rd ,Butler,OH, 44822-9729","parsed":{"street":"6639 Hay Rd","city":"Butler","state":"OH","zip":"44822-9729"},"normalized":{"street_norm":"6639 HAY RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9729"},"geocode":{"latitude":40.577328358069,"longitude":-82.342073642544,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":26,"raw_value":"5375 Teeter Rd ,Butler,OH, 44822-9623","parsed":{"street":"5375 Teeter Rd","city":"Butler","state":"OH","zip":"44822-9623"},"normalized":{"street_norm":"5375 TEETER RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9623"},"geocode":{"latitude":40.613021928218,"longitude":-82.446560272431,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":27,"raw_value":"4257 Harris Rd ,Butler,OH, 44822-9725","parsed":{"street":"4257 Harris Rd","city":"Butler","state":"OH","zip":"44822-9725"},"normalized":{"street_norm":"4257 HARRIS RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9725"},"geocode":{"latitude":40.565280515051,"longitude":-82.369589025744,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","parsed":{"street":"6072 Possum Run Rd","city":"Bellville","state":"OH","zip":"44813-9196"},"normalized":{"street_norm":"6072 POSSUM RUN RD","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9196"},"geocode":null,"errors":[{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]},{"row_index":29,"raw_value":"4924 State Route 95 ,Bellville,OH, 44813-9151","parsed":{"street":"4924 State Route 95","city":"Bellville","state":"OH","zip":"44813-9151"},"normalized":{"street_norm":"4924 STATE ROUTE 95","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9151"},"geocode":{"latitude":40.625725068784,"longitude":-82.393252447588,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":30,"raw_value":"7719 Hill Rd ,Butler,OH, 44822-8808","parsed":{"street":"7719 Hill Rd","city":"Butler","state":"OH","zip":"44822-8808"},"normalized":{"street_norm":"7719 HILL RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8808"},"geocode":{"latitude":40.552749842081,"longitude":-82.405077241822,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":31,"raw_value":"7402 Butler North Liberty Rd ,Butler,OH, 44822-8920","parsed":{"street":"7402 Butler North Liberty Rd","city":"Butler","state":"OH","zip":"44822-8920"},"normalized":{"street_norm":"7402 BUTLER NORTH LIBERTY RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8920"},"geocode":{"latitude":40.556437732303,"longitude":-82.418562257445,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":32,"raw_value":"3711 Cole Rd ,Perrysville,OH, 44864-9659","parsed":{"street":"3711 Cole Rd","city":"Perrysville","state":"OH","zip":"44864-9659"},"normalized":{"street_norm":"3711 COLE RD","city_norm":"PERRYSVILLE","state_norm":"OH","zip5":"44864","zip4":"9659"},"geocode":{"latitude":40.624238984337,"longitude":-82.375498464701,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":33,"raw_value":"7429 Divelbiss Rd ,Butler,OH, 44822-9715","parsed":{"street":"7429 Divelbiss Rd","city":"Butler","state":"OH","zip":"44822-9715"},"normalized":{"street_norm":"7429 DIVELBISS RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9715"},"geocode":{"latitude":40.557919445779,"longitude":-82.449890659824,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":34,"raw_value":"3695 Statler Rd ,Butler,OH, 44822-9611","parsed":{"street":"3695 Statler Rd","city":"Butler","state":"OH","zip":"44822-9611"},"normalized":{"street_norm":"3695 STATLER RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9611"},"geocode":{"latitude":40.555222860217,"longitude":-82.381846732876,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":35,"raw_value":"4892 Teeter Rd ,Bellville,OH, 44813-9165","parsed":{"street":"4892 Teeter Rd","city":"Bellville","state":"OH","zip":"44813-9165"},"normalized":{"street_norm":"4892 TEETER RD","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9165"},"geocode":{"latitude":40.625005340157,"longitude":-82.444645850745,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":36,"raw_value":"54 Cleveland St ,Butler,OH, 44822-9305","parsed":{"street":"54 Cleveland St","city":"Butler","state":"OH","zip":"44822-9305"},"normalized":{"street_norm":"54 CLEVELAND ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9305"},"geocode":{"latitude":40.587063158218,"longitude":-82.423100356195,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":37,"raw_value":"175 College St ,Butler,OH, 44822-9330","parsed":{"street":"175 College St","city":"Butler","state":"OH","zip":"44822-9330"},"normalized":{"street_norm":"175 COLLEGE ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9330"},"geocode":{"latitude":40.592277961364,"longitude":-82.429089211531,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":38,"raw_value":"25 4th Ave ,Butler,OH, 44822-9759","parsed":{"street":"25 4th Ave","city":"Butler","state":"OH","zip":"44822-9759"},"normalized":{"street_norm":"25 4TH AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9759"},"geocode":{"latitude":40.587316263865,"longitude":-82.431691739446,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":39,"raw_value":"31 5th Ave ,Butler,OH, 44822-8923","parsed":{"street":"31 5th Ave","city":"Butler","state":"OH","zip":"44822-8923"},"normalized":{"street_norm":"31 5TH AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8923"},"geocode":{"latitude":40.587288261692,"longitude":-82.432919118897,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":40,"raw_value":"190 Highland Dr ,Butler,OH, 44822-9668","parsed":{"street":"190 Highland Dr","city":"Butler","state":"OH","zip":"44822-9668"},"normalized":{"street_norm":"190 HIGHLAND DR","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9668"},"geocode":{"latitude":40.592845172002,"longitude":-82.431592786434,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":41,"raw_value":"23 Drummond St ,Butler,OH, 44822-9765","parsed":{"street":"23 Drummond St","city":"Butler","state":"OH","zip":"44822-9765"},"normalized":{"street_norm":"23 DRUMMOND ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9765"},"geocode":{"latitude":40.586306222151,"longitude":-82.422043763751,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":42,"raw_value":"3470 Robinson Rd ,Mansfield,OH, 44903-9181","parsed":{"street":"3470 Robinson Rd","city":"Mansfield","state":"OH","zip":"44903-9181"},"normalized":{"street_norm":"3470 ROBINSON RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9181"},"geocode":{"latitude":40.849724327971,"longitude":-82.466155232053,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":43,"raw_value":"615 Eby Rd ,Shiloh,OH, 44878-8870","parsed":{"street":"615 Eby Rd","city":"Shiloh","state":"OH","zip":"44878-8870"},"normalized":{"street_norm":"615 EBY RD","city_norm":"SHILOH","state_norm":"OH","zip5":"44878","zip4":"8870"},"geocode":{"latitude":40.87318035767,"longitude":-82.491783462698,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":44,"raw_value":"2607 State Route 603 ,Ashland,OH, 44805-9632","parsed":{"street":"2607 State Route 603","city":"Ashland","state":"OH","zip":"44805-9632"},"normalized":{"street_norm":"2607 STATE ROUTE 603","city_norm":"ASHLAND","state_norm":"OH","zip5":"44805","zip4":"9632"},"geocode":{"latitude":40.885071015179,"longitude":-82.425010972336,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":45,"raw_value":"215 Forest Ave ,Butler,OH, 44822-8824","parsed":{"street":"215 Forest Ave","city":"Butler","state":"OH","zip":"44822-8824"},"normalized":{"street_norm":"215 FOREST AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8824"},"geocode":{"latitude":40.592850815556,"longitude":-82.433080469707,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":46,"raw_value":"2958 Pavonia North Rd ,Mansfield,OH, 44903-7202","parsed":{"street":"2958 Pavonia North Rd","city":"Mansfield","state":"OH","zip":"44903-7202"},"normalized":{"street_norm":"2958 PAVONIA NORTH RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7202"},"geocode":{"latitude":40.835641036342,"longitude":-82.439368838875,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":47,"raw_value":"2025 Pavonia West Rd ,Mansfield,OH, 44903-9481","parsed":{"street":"2025 Pavonia West Rd","city":"Mansfield","state":"OH","zip":"44903-9481"},"normalized":{"street_norm":"2025 PAVONIA WEST RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9481"},"geocode":{"latitude":40.82453196739,"longitude":-82.439530730392,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":48,"raw_value":"2333 Olivesburg Rd ,Mansfield,OH, 44903-9009","parsed":{"street":"2333 Olivesburg Rd","city":"Mansfield","state":"OH","zip":"44903-9009"},"normalized":{"street_norm":"2333 OLIVESBURG RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9009"},"geocode":{"latitude":40.818150164022,"longitude":-82.487596892295,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":49,"raw_value":"4557 State Route 545 ,Ashland,OH, 44805-9644","parsed":{"street":"4557 State Route 545","city":"Ashland","state":"OH","zip":"44805-9644"},"normalized":{"street_norm":"4557 STATE ROUTE 545","city_norm":"ASHLAND","state_norm":"OH","zip5":"44805","zip4":"9644"},"geocode":{"latitude":40.883227327515,"longitude":-82.429412625095,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]}],"errors":[{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]}
 ```
 
-Measured aggregate for that run, which is everything the example was there to demonstrate:
+Measured aggregate for that run:
 
 | Field | Value |
 |-------|-------|
@@ -596,15 +600,15 @@ Measured aggregate for that run, which is everything the example was there to de
 | `failed` | 1 |
 | `results` length | 50, in file order, `row_index` 0 through 49 |
 | `errors` length | 1 |
-| Distinct `provider` values in `results` | `census` for the 49 matches, `null` for the one failure |
+| Distinct `provider` values in `results` | `census` on the 49 matches. The failing row has no `geocode` object at all — the member is `null` — so it carries no `provider` key to report |
 | Response size | 21362 bytes |
-| Elapsed | 7.4 s, about 147 ms per address |
+| Elapsed | 6.9 s, about 138 ms per address |
 
 The single failure is **row 28**, whose `error_type` is `geocoding_no_match` at `stage` `geocoding` with the message `No provider matched the address. Providers attempted: census.` It parsed, validated, and normalized cleanly — Census simply has no match for that rural address — so it appears in `errors` while the request still returns `200`, which is the [200-with-domain-error convention](#why-a-rejected-address-still-returns-200) working as designed. Its raw value is line 30 of `geoaddress-50-csv.csv` if you want to reproduce it.
 
-For the exact per-item `AddressResult` shape, see the [single-address](#post-apiaddress) and [batch](#post-apiaddresses) examples above, which show it in full on two records. Every item in `results` here has that same shape.
+Every other item in `results` has the shape the [single-address](#post-apiaddress) and [batch](#post-apiaddresses) examples show, which is worth reading first if you are skimming: one `AddressResult` per data row, in file order, with `row_index` running 0 through 49.
 
-*Source: response captured from a running service on Node.js 24.19.0 against `geoaddress-50-csv.csv` (SHA256 `567f4fcdad09066b8a0ebc43b3082fa938edb1427fe82e8269b5c45574e4f92a`); `GEOCODING_PROVIDER=census`.*
+*Source: response captured from a running service on Node.js 24.19.0 against `geoaddress-50-csv.csv` (SHA256 `567f4fcdad09066b8a0ebc43b3082fa938edb1427fe82e8269b5c45574e4f92a`); `GEOCODING_PROVIDER=census`. The body above is the captured bytes verbatim; the timing is that request's own elapsed time over a live network, so it varies with the provider's latency rather than with this service.*
 
 ### `GET /health`
 
@@ -624,7 +628,7 @@ Content-Type: application/json
 Content-Length: 15
 Cache-Control: no-store
 X-Content-Type-Options: nosniff
-Date: Thu, 06 Aug 2026 18:55:33 GMT
+Date: Thu, 06 Aug 2026 21:40:21 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 
@@ -802,6 +806,8 @@ curl -s http://localhost:8000/api/address
 {"message":"No route matches GET /api/address."}
 ```
 
+<a id="why-a-rejected-address-still-returns-200"></a>
+
 ### Why a rejected address still returns `200`
 
 A domain error means the service did its job and the *data* was the problem. The request was received, parsed, dispatched, and answered successfully, so the transport status says `200` and the body says what went wrong:
@@ -833,6 +839,8 @@ All four are applied by `validateAddress`, and all four must pass.
 
 *Source: Technical Specification §2.1 F-005 Validation Rules.*
 
+<a id="request-limits"></a>
+
 ### Request limits
 
 | Limit | Value | Enforced by |
@@ -852,7 +860,7 @@ All four are applied by `validateAddress`, and all four must pass.
 | A CSV with more than 1000 data rows | the row that crosses the bound | after tokenizing the whole file |
 | An address with more than four comma-separated components | the fourth comma | after splitting on every comma |
 
-Measured against hostile payloads on Node 22, one fresh server process per payload, with peak heap reported as the rise above a collected baseline:
+Measured against hostile payloads on **Node 22** — not the 24.19.0 runtime the rest of this document is captured on, and labelled so the two are not confused ([why that distinction matters](#the-runtime-version-is-a-security-control)) — one fresh server process per payload, with peak heap reported as the rise above a collected baseline:
 
 | Payload | Outcome | Peak heap |
 |---------|---------|-----------|
@@ -868,6 +876,8 @@ Source: `server.js` `parseCsv`
 Two consequences of enforcing early that are worth knowing as a client:
 
 - **The separator count is a pre-filter, not the limit.** It refuses a body that could not possibly be a batch within the limit, and its message says so — `Request body exceeds the limit of 1000 addresses.` A payload that is over the limit but small enough to hold reaches the exact check instead and gets the precise count: `Batch contains 1001 addresses, which exceeds the limit of 1000.` Both are `413`.
+- **The pre-filter is not scoped per endpoint.** One reader serves both JSON endpoints, so a `POST /api/address` body is bounded by the same batch-shaped ceiling as a batch, and a single-address request carrying more separators than that ceiling allows is refused with the batch limit's message even though the endpoint takes one address. That is deliberate rather than an oversight: the specification states no per-request size limit, so a narrower single-address bound would be a limit this service invented, and one reader with one bound is the version that can be read and audited in a single place.
+Source: `server.js` `readJsonBody`
 - **An over-limit body is still read to the end before the refusal is sent.** That is deliberate: answering mid-upload makes the runtime tear the connection down while the client is still writing, and the client then sees a reset instead of the `413` it was sent. Reading to the end costs no memory — each chunk is dropped as it arrives — and lets the status arrive. The drain ends when the body ends, or when the 30-second `requestTimeout` does.
 
 **Why the request timeout takes two mechanisms.** Node's `requestTimeout` bounds only the time allowed to *receive* a complete request from the client; it protects against a slow or stalled uploader. It does not bound how long a handler then runs. On its own it would therefore leave the documented 30-second limit unenforced for the part of a request that actually takes time — a handler walking the provider chain could run far longer while `requestTimeout` sat satisfied, having received the request promptly. So a separate operation deadline, built from the same 30-second figure, is started at dispatch and threaded through every provider call, retry wait, and batch iteration. What a caller experiences is one limit; delivering it needs both halves. See [Performance Characteristics](#performance-characteristics) for what happens when the deadline is reached.
@@ -968,7 +978,7 @@ The street now begins with a quote character and the ZIP ends with one, so the Z
 
 ## Code Walkthrough
 
-The whole service is [`server.js`](server.js): **24 exported functions plus 21 private helpers**, each of the 45 carrying a JSDoc block, plus six `@typedef` blocks and one `@callback` that state the wire and callback contracts once and reference them everywhere. The 24 are the public API — they are what `module.exports` exposes and what the generated reference documents; the 19 are marked `@private` and exist so behavior several public functions share is written once. The rendered reference lives at [`docs/api/module-server.html`](docs/api/module-server.html) after `npm run docs`, and the annotated source with its inline comments at [`docs/api/server.js.html`](docs/api/server.js.html).
+The whole service is [`server.js`](server.js): **24 exported functions plus 21 private helpers**, each of the 45 carrying a JSDoc block, plus six `@typedef` blocks and one `@callback` that state the wire and callback contracts once and reference them everywhere. The 24 are the public API — they are what `module.exports` exposes and what the generated reference documents; the 21 are marked `@private` and exist so behavior several public functions share is written once. The rendered reference lives at [`docs/api/module-server.html`](docs/api/module-server.html) after `npm run docs`, and the annotated source with its inline comments at [`docs/api/server.js.html`](docs/api/server.js.html).
 
 Inline `//` comments in the file explain **why**, not what. Nine behaviors carry one, chosen because each is a place a reader would otherwise guess wrongly: the RFC 4180 quote handling, the CRLF stripping, the post-split trim, the ZIP+4 split, the case folding, the provider ordering, the retry budget, the batch rejection, and the `200`-with-domain-error convention.
 
@@ -1004,10 +1014,10 @@ flowchart LR
 | Function | What it does |
 |----------|--------------|
 | `startServer` | Resolves and range-checks the port, creates the `node:http` server with the one connection setting the specification states — `requestTimeout` 30000 ms — and binds. Returns the server so a caller can inspect or close it. A port outside 0–65535 is a synchronous `RangeError`; an unbindable port is the server's `error` event. |
-| `routeRequest` | Matches method and pathname against the five endpoints and answers `404` for anything else. Only the pathname selects a handler, so `/health?probe=1` routes normally. |
+| `routeRequest` | Compares the request target — `req.url` with only its query or fragment removed — **byte for byte** against the five endpoint literals, and answers `404` for anything else. The target is deliberately **not** normalized through `URL`, because `URL` is a normalizer and normalizing is what let several spellings alias one endpoint; nothing is decoded and no path segment is resolved. Only the part left of `?` or `#` selects a handler, so `/health?probe=1` routes normally. |
 | `sendJson` | The single writer for every response. Because there is no other, the JSON-only response contract is structural rather than conventional. Serializes once and measures the length with `Buffer.byteLength` rather than allocating a second full-size copy of a large batch response. |
 | `readJsonBody` | Checks the media type before buffering a byte, then counts structural separators while streaming so an over-limit batch is refused before `JSON.parse` builds it. Throws with a `status` property so the handler can map it to `415`, `413`, or `400`. A refused body is drained to its end first, so the `413` is readable rather than lost to a connection reset. |
-| `parseMultipartCsv` | Finds the boundary, skips non-file parts, and requires the first file part to be a CSV. Locates the part by scanning the raw buffer with `Buffer.indexOf` rather than decoding and splitting the whole body — the delimiter and part headers are ASCII, so a byte scan cannot cut a multi-byte UTF-8 sequence — then decodes only the located part's bytes as UTF-8. |
+| `parseMultipartCsv` | Finds the boundary, skips non-file parts, and requires **exactly one** file part, which must be a CSV — a second file part is rejected with `400` rather than ignored. A part counts as a file when it carries a `filename` attribute in either legal spelling, quoted or the bare RFC 2045 token form. Locates the part by scanning the raw buffer with `Buffer.indexOf` rather than decoding and splitting the whole body — the delimiter and part headers are ASCII, so a byte scan cannot cut a multi-byte UTF-8 sequence — then decodes only the located part's bytes as UTF-8. |
 
 Two details worth knowing. `startServer` treats an empty `PORT` as unset, because `.env.example` ships `PORT=` blank and `Number('')` is `0`, which would bind an arbitrary free port. And the rejected-promise handler lives in the `createServer` callback rather than inside the router, so an unexpected throw becomes a generic `500` instead of an unhandled rejection that kills the process.
 
@@ -1196,11 +1206,21 @@ The four fields are assembled into a single-line query string. No IP address, he
 
 Assume every provider logs the queries it receives. Read the terms of whichever you enable, and if the addresses you process are personal data under a regime such as the GDPR or a US state privacy law, then selecting a provider is a processor decision with the obligations that follow — a contractual basis, a lawful basis for the transfer, and a record of it. This service cannot make that decision for you, which is why `GEOCODING_PROVIDER` has no default.
 
-**What the request path itself exposes.** All five endpoints are unauthenticated by design ([Limitations](#limitations-and-out-of-scope)), so anyone who can reach the service can submit addresses and read geocodes, and can spend your metered quota doing it. Put an authenticating proxy in front; the requirements are in [Managed platform](#managed-platform). Responses carry `Cache-Control: no-store` so intermediaries do not retain them ([Response headers](#response-headers)), and provider credentials travel in headers rather than URLs so they do not land in access logs — but a proxy that logs request URLs will still log the addresses in a query string it adds, and one that logs `Authorization` will log the SmartyStreets credential. Configure redaction accordingly.
+**What the request path itself exposes.** All five endpoints are unauthenticated by design ([Limitations](#limitations-and-out-of-scope)), so anyone who can reach the service can submit addresses and read geocodes, and can spend your metered quota doing it. Put an authenticating proxy in front; the requirements are in [Managed platform](#managed-platform). Responses carry `Cache-Control: no-store` so intermediaries do not retain them ([Response headers](#response-headers)). Where provider credentials travel differs by provider, and the difference decides what you have to redact:
 
-**What this repository publishes.** Deliberately little: the four sample addresses this document cites are already in `geoaddress-50-csv.csv`, and the four worked examples show five coordinates between them. The full geocoded dataset is **not** printed here, and [`POST /api/upload`](#post-apiupload) explains why.
+| Provider | Credential travels in | Redaction obligation |
+|----------|-----------------------|----------------------|
+| `google` | the **request URL**, as the `key` query parameter — that is the only method the Geocoding API supports | Redact outbound request URLs anywhere they are logged. Any egress proxy, network appliance, or connection log that records the full URL records the key with it |
+| `smartystreets` | an `Authorization: Basic` header | Redact `Authorization` in any log that captures request headers |
+| `census`, `nominatim` | no credential is sent | None |
 
-*Source: `server.js` `geocodeAddress` (query construction, `REQUIRED_QUERY_FIELDS`), `sendJson` (response headers), full-source scan for persistence and log sinks; OSMF Nominatim Usage Policy; Technical Specification §1.3.2 (excluded capabilities).*
+The service itself never logs, and it withholds the request URL from every message it raises for exactly this reason ([Group 5 — Geocoding providers](#code-walkthrough)) — but the redaction above is the surrounding infrastructure's job, not something this process can do for it. A proxy that logs request URLs will also log the addresses in any query string it adds. Configure redaction accordingly.
+
+**What this repository publishes.** The fifty addresses themselves were already here: they are the committed contents of `geoaddress-50-csv.csv`. What this document adds is the **coordinate pairing** — [`POST /api/upload`](#post-apiupload) prints that endpoint's complete captured response, which pairs every one of the fifty with the coordinate Census returned for it, and the smaller examples show five more between them. That is a deliberate consequence of this project's documentation contract, which requires every example to show its real response body rather than a summary; it is not an oversight. If you fork this repository into a setting where publishing that pairing is unacceptable, the upload body block is the one to remove, and the aggregate table beside it preserves what the example demonstrates. Note also that the generated `docs/api/index.html` embeds the same content — see [Generating API Documentation](#generating-api-documentation), which is why that tree should not be served from a public origin.
+
+*Source: `server.js` `geocodeAddress` (query construction, `REQUIRED_QUERY_FIELDS`), `geocodeWithGoogle` (the `key` query parameter), `geocodeWithSmartyStreets` (the `Authorization: Basic` header), `sendJson` (response headers), full-source scan for persistence and log sinks; OSMF Nominatim Usage Policy; Technical Specification §1.3.2 (excluded capabilities).*
+
+<a id="which-failures-are-retried"></a>
 
 #### Which failures are retried
 
@@ -1365,6 +1385,8 @@ curl -s http://localhost:8000/health
 
 The service is a single process with no business or persisted state. Stopping it loses nothing, because nothing is persisted between requests.
 
+<a id="container-build"></a>
+
 ### Container build
 
 The image is small because the dependency footprint is: a pinned slim Node.js 24 base, the manifest, and one source file. **Nothing is installed and nothing is fetched from a package registry at build time** — the runtime has zero dependencies, so the build has no registry step to fail, to be tampered with, or to make non-reproducible.
@@ -1451,6 +1473,8 @@ docker push "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:
 | `TAG` | An immutable identifier — a commit SHA or a release version. Deploy that, not `latest`, so a rollback names an exact image. |
 | `latest` | A convenience alias only. It is not a deployment target, because it does not identify what is running. |
 
+<a id="managed-platform"></a>
+
 ### Managed platform
 
 The deployment target is Cloud Run in region `us-east1`. The service fits its model directly: one HTTP process, one port, no local disk, no background work between requests. **No business or persisted state lives in the process** — no session, no cache, no accumulated result. The one exception is deliberate and worth naming: the `nominatim` adapter keeps in-process request-pacing state so it can hold its one-request-per-second floor across requests. That state is per-instance, which is what makes the pacing floor per-instance too; see [Running the `nominatim` provider](#running-the-nominatim-provider) before scaling out with that provider selected.
@@ -1498,6 +1522,8 @@ The controls therefore have to live at the edge — Cloud Run, a load balancer, 
 **A note on where this leaves you if you skip row 1.** Rows 2 through 8 are still worth having, but per-IP quotas are trivially evaded and a budget alert tells you about the loss after it happens. Authenticated access is the control the others depend on; the rest are depth behind it.
 
 Source: `server.js` `MAX_BATCH_ADDRESSES`, `MAX_CSV_ROWS`, `PROVIDER_FALLBACK_CHAIN`. Response-amplification and call-ceiling figures are the measured ones in [Resource envelope](#resource-envelope) and [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs).
+
+<a id="tls-termination"></a>
 
 ### TLS termination
 
@@ -1575,6 +1601,8 @@ CSP and frame-ancestors headers are deliberately **not** in the listing. Every r
 | Liveness | `/health` | GET | `200` | 10 s | 3 |
 | Readiness | `/ready` | GET | `200` | 10 s | 3 |
 
+**Configure both probes with `GET`, not `HEAD`.** A `HEAD` request matches no route here — the path matches but the method does not, and the router requires both — so it answers `404`, which an orchestrator reads as a failing instance. The specification names `GET` for both probes, and the router serves exactly the methods it documents.
+
 Point liveness at `/health` and readiness at `/ready`, never the reverse. `/health` answers from the process alone, so it fails only when the process is genuinely unable to serve — which is the one condition a restart can fix. `/ready` answers only when the dataset is readable **and** a provider is configured with the credentials it needs, so an instance that was never going to be able to work is taken out of rotation instead of restarted in a loop.
 
 `/ready` catches two distinct problems, each with its own `message`: a missing or unrecognized `GEOCODING_PROVIDER`, and a provider selected without the credential it needs (`missing_credential`). What it does not catch is an instance whose configuration is complete but whose egress is blocked; that surfaces as `geocoding_error` on real traffic, so alert on the error rate rather than expecting the probe to find it. [`GET /ready`](#api-documentation) sets out the full list of what the probe leaves unproven.
@@ -1596,7 +1624,7 @@ A failing readiness probe returns `500`, not the conventional `503`: the specifi
 | Concurrency | Left to the platform. The service caps nothing at the socket level, so per-instance concurrency is bounded by the memory envelope rather than by a number this process enforces — size it from the per-request cost below. Batch and upload requests process sequentially *inside* one request, so throughput scales by adding instances rather than by raising per-instance concurrency. **If you run the `nominatim` provider, read this together with [Running the `nominatim` provider](#running-the-nominatim-provider)**: the request spacing is per-instance, while the usage policy limit is per-application, so adding instances multiplies the rate the endpoint sees. |
 | Disk | None. Nothing is written at runtime. |
 
-**What one request costs.** The sizing driver is the *response*, not the request, which is worth knowing before tuning the envelope. The F-008 error schema repeats `raw_value` in every error object alongside the copy already in the result, so a large input is amplified on the way out. Measured on Node 22 against the running service, one fresh process per payload, peak heap reported as the rise above a collected baseline:
+**What one request costs.** The sizing driver is the *response*, not the request, which is worth knowing before tuning the envelope. The F-008 error schema repeats `raw_value` in every error object alongside the copy already in the result, so a large input is amplified on the way out. Measured on **Node 22** — again not the 24.19.0 runtime the executed examples come from, and labelled for the same reason ([why](#the-runtime-version-is-a-security-control)) — against the running service, one fresh process per payload, peak heap reported as the rise above a collected baseline:
 
 | Request | Request size | Response size | Peak heap for that request |
 |---------|--------------|---------------|----------------------------|
@@ -1670,14 +1698,16 @@ Measured on Node.js 24.19.0 against the bundled dataset, `GEOCODING_PROVIDER=cen
 | `GET /ready` | 1.6 – 7.0 ms | one 2250-byte file read |
 | `POST /api/address`, validation failure | 1.5 – 1.7 ms | nothing — the pipeline short-circuits before any provider call |
 | `POST /api/address`, full pipeline with a provider match | 132 – 336 ms, n=8 | the provider round trip |
-| `POST /api/upload`, all 50 dataset records | 7.1 – 7.4 s (about 145 ms per address) | 50 sequential provider round trips |
+| `POST /api/upload`, all 50 dataset records | 6.8 – 7.2 s (about 137 – 144 ms per address), n=3 | 50 sequential provider round trips |
 
-The shape of that table is the important part: the local stages — parse, validate, normalize — cost approximately 1.5 ms per address, and everything else is the provider. A batch's duration is therefore roughly the item count times one provider round trip, and the way to make it faster is a faster or nearer provider, not faster local code.
+The shape of that table is the important part: the local stages — parse, validate, normalize — cost approximately 1.5 ms per address, and everything else is the provider. A batch's duration is therefore roughly the item count times one provider round trip, and the way to make it faster is a faster or nearer provider, not faster local code. The spread on the upload row is the provider's, not this service's: across those three runs the response was **byte-identical at 21362 bytes** every time while the elapsed time moved by about 350 ms.
 
 **Why `/ready` costs slightly more than `/health`, and why it is still cheap.** `/health` answers from the process alone, while `/ready` additionally reads the 2250-byte dataset from disk and inspects the environment. Both are local: nothing upstream is contacted, so neither probe can hang on a provider and any probe timeout works, including the platform default. The consequence to keep in mind is not cost but coverage — a provider that is configured yet unreachable still reports ready, and that surfaces as `geocoding_error` on real traffic rather than in the probe.
 Source: `server.js` `handleGetReady`
 
 *Per-stage budget and batch targets are governed by Technical Specification §6.3.7.1; the figures above are what this implementation measured rather than a restatement of that budget.*
+
+<a id="the-timeout-interaction-to-know-about"></a>
 
 ### The timeout interaction to know about
 
@@ -1843,11 +1873,11 @@ That static server is a convenience, not a project dependency — nothing in `pa
 
 Two things worth knowing about the build. `jsdoc.json` sets `allowUnknownTags` to `false`, so a malformed or non-standard tag **fails the build** rather than passing silently; the documentation build is the only automated check on annotation quality here. And because the README is the generated home page, editing either `README.md` or `server.js` changes the output — re-run `npm run docs` after either.
 
-Three known limits of the generated copy, all consequences of the default JSDoc template and none of them affecting this document as read in the repository or on GitHub:
+Two known limits of the generated copy and one maintenance rule that follows from them, all consequences of the default JSDoc template and none of them affecting this document as read in the repository or on GitHub:
 
 - This document's relative links — `server.js`, `geoaddress-50-csv.csv`, `package.json` — are written relative to the **repository root**, which is where the README lives. Rendered into `docs/api/index.html` they resolve relative to `docs/api/` instead and do not open. Read the repository copy to follow them.
-- The table-of-contents links do not jump on the generated page. The default template's Markdown renderer emits no heading identifiers, so there is nothing for `#setup-instructions` to target. The same links work on GitHub, which does generate them.
 - On `docs/api/module-server.html`, backticks inside JSDoc comments appear as literal backtick characters rather than as inline code, because no Markdown plugin is configured — `jsdoc.json` is kept to the minimum key set. The text is unaffected; only its styling is.
+- **A new heading needs an explicit anchor, or links to it will work on GitHub and silently fail on the generated page.** The default template's Markdown renderer emits no heading identifiers of its own, so `#setup-instructions` has something to target only because `<a id="setup-instructions"></a>` precedes that heading in this file. Raw HTML anchors do survive the rendering, so every internal link in this document is carried by one: 41 internal link targets, 41 explicit anchors, none of them unresolved in `docs/api/index.html` after a build, and no anchor declared twice. GitHub generates heading identifiers itself, which is exactly what makes a missing anchor easy to miss — it breaks nothing you would notice in the repository copy.
 
 ---
 
@@ -1887,7 +1917,7 @@ Deliberately absent. Each of these is excluded by the specification, and none is
 | Reverse geocoding | Coordinates to address is not offered; the pipeline runs one way |
 | Address history and versioning | Nothing is stored, so nothing has a history |
 | User authentication | No credential, token, or session is checked — all five endpoints answer anyone who can reach the port. **Authenticated edge access is a deployment prerequisite, not an option: see [Mandatory edge controls](#mandatory-edge-controls).** |
-| Rate limiting | No per-client throttle. The only spacing is the Nominatim adapter's one-request-per-second floor, which protects that provider rather than this service — and which is per-instance, not per-deployment. The in-process caps on connections, body size, and batch size bound *memory*; they are not abuse control. **See [Mandatory edge controls](#mandatory-edge-controls).** |
+| Rate limiting | No per-client throttle. The only spacing is the Nominatim adapter's one-request-per-second floor, which protects that provider rather than this service — and which is per-instance, not per-deployment. The in-process limits that do exist — 1000 addresses, 1000 CSV data rows, and the 30-second deadline — bound the *work* one request may ask for; there is no cap on connections and no body-size limit at all, and none of the three is abuse control. **See [Mandatory edge controls](#mandatory-edge-controls).** |
 | Circuit breaking and provider budgets | No breaker and no spend cap. A provider outage turns each request into a full timeout-and-retry walk of the chain, and nothing in this service limits what that costs upstream. **See [Mandatory edge controls](#mandatory-edge-controls), rows 5 and 8.** |
 | Caching | Every request re-runs the pipeline, including the provider call. Two identical requests cost two provider calls. The OSMF Nominatim Usage Policy *requires* caching of results, so a deployment using that provider must supply a cache in front of this service or in front of its own Nominatim instance. |
 | OpenStreetMap attribution | Not emitted. Nominatim returns a `licence` field, and its usage policy requires attribution to be clearly displayed, but `GeocodeResult` has five specification-fixed keys with no room for it. **A surface presenting Nominatim-derived coordinates to end users must carry OpenStreetMap attribution itself.** Emitting it through the API would need a change to the frozen response contract. |
@@ -1949,6 +1979,8 @@ Two further boundaries that follow from how the service is built rather than fro
 | [`.env.example`](.env.example) | Configuration template, five options, no values |
 | [`package.json`](package.json) | Runtime floor, scripts, the single development dependency |
 | [`jsdoc.json`](jsdoc.json) | Documentation build configuration |
+
+<a id="runtime-endpoints-called"></a>
 
 ### Runtime endpoints called
 
