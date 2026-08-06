@@ -5,34 +5,28 @@
  * parses, validates, normalizes, and geocodes US postal addresses supplied one at
  * a time, in batches, or as an uploaded CSV file.
  *
- * The service exposes five endpoints - `/api/address`, `/api/addresses`,
- * `/api/upload`, `/health`, and `/ready` - and runs every address through the
- * same four-stage pipeline: parsing (F-004), validation (F-005), normalization
- * (F-006), and geocoding (F-007). A stage that cannot complete produces a
- * structured error (F-008) inside the response body rather than an exception on
- * the wire, so a request that was itself processed successfully returns HTTP 200
- * even when individual addresses failed.
+ * The five endpoints - `/api/address`, `/api/addresses`, `/api/upload`, `/health`,
+ * and `/ready` - put every address through the same four-stage pipeline: parsing
+ * (F-004), validation (F-005), normalization (F-006), geocoding (F-007). A stage
+ * that cannot complete produces a structured error (F-008) inside the response
+ * body rather than an exception on the wire, so a request that was itself
+ * processed successfully returns HTTP 200 even when individual addresses failed.
  *
- * Runtime dependencies: none. Only Node core modules and the global `fetch` are
- * used, so `npm install` pulls nothing that runs in production.
+ * Runtime dependencies: none. Node core modules and the global `fetch` only.
  *
- * Configuration is read from the environment and nothing is defaulted except
- * `PORT`. There are exactly five configuration options and this file invents no
- * sixth. `GEOCODING_PROVIDER` is required and must be one of `census`,
- * `nominatim`, `google`, `smartystreets`, or `fallback`. Selecting `google`
- * requires `GOOGLE_MAPS_API_KEY`; selecting `smartystreets` requires both
- * `SMARTYSTREETS_AUTH_ID` and `SMARTYSTREETS_AUTH_TOKEN`. `census` and
- * `nominatim` need no credential. See `.env.example` for the full list.
+ * Configuration is five environment variables read from the process environment,
+ * and only `PORT` has a default. `GEOCODING_PROVIDER` is required and must be one
+ * of `census`, `nominatim`, `google`, `smartystreets`, or `fallback`; `google`
+ * requires `GOOGLE_MAPS_API_KEY`, and `smartystreets` requires both
+ * `SMARTYSTREETS_AUTH_ID` and `SMARTYSTREETS_AUTH_TOKEN`. See `.env.example`.
  *
- * Every provider endpoint, including Nominatim's, is a module constant rather
- * than a configuration key, and the identifying `User-Agent` that the
- * OpenStreetMap Foundation's Nominatim Usage Policy requires is a module constant
- * too. The specification's provider configuration names four environment
- * variables and no endpoint override, so introducing one would invent a key the
- * interface never names. The usage policy's remaining obligations - attribution,
- * caching results rather than re-querying, and running a private instance when
- * geocoding is an application's primary function - are operator responsibilities
- * documented in README.md, not settings this file reads.
+ * Provider endpoints, and the identifying `User-Agent` Nominatim's usage policy
+ * requires, are module constants rather than configuration keys: the
+ * specification's provider configuration names four environment variables and no
+ * endpoint override, so introducing one would invent a key the interface never
+ * names. What follows from that for Nominatim - whose public instance a service
+ * like this one may not use - is documented on {@link geocodeWithNominatim} and in
+ * README.md.
  *
  * Source: Technical Specification 7.2.2 (endpoint surface); 2.1 F-001..F-008
  * (features, schemas, error vocabulary); 6.3.3.4 (HTTP status mapping); 6.3.4.1
@@ -45,16 +39,12 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const dns = require('node:dns');
 const { URL } = require('node:url');
 
 // ---------------------------------------------------------------------------
-// Module constants
-//
-// Every value below is transcribed from the specification or derived from it by
-// an inference that is stated in the comment. Nothing here is a convenience
-// default: the AWE-bench rule forbids introducing a value the specification does
-// not state, so where a number had to be chosen its derivation is recorded.
+// Module constants. Each value is transcribed from the specification, or derived
+// from it by an inference the comment states, so nothing here is a convenience
+// default the specification never named.
 // ---------------------------------------------------------------------------
 
 // The only sanctioned default in the file. The specification documents the local
@@ -73,67 +63,12 @@ const DEFAULT_PORT = 8000;
 const REQUEST_TIMEOUT_MS = 30000;
 
 // The end-to-end deadline for answering a request, enforced with an AbortSignal that
-// reaches every provider call, retry wait, and batch iteration. This is the other
-// half of the specified 30-second timeout: REQUEST_TIMEOUT_MS bounds reading the
-// request, this bounds answering it.
-//
-// The same 30-second figure is deliberately reused rather than a second number
-// invented. The specification states one request timeout, and a caller experiences it
-// as one number regardless of which phase consumed the time; a request answered
-// after 45 seconds has broken the documented limit whether it spent that time being
-// received or being processed.
+// reaches every provider call, retry wait, and batch iteration: REQUEST_TIMEOUT_MS
+// bounds receiving the request, this bounds answering it. The same 30-second figure
+// is reused rather than a second one invented, because the specification states one
+// request timeout and a caller experiences it as one number whichever phase spent it.
 // Source: Technical Specification 6.3.2.5
 const OPERATION_DEADLINE_MS = REQUEST_TIMEOUT_MS;
-
-// Applied as `headersTimeout`. Derived, not stated, but it is not free to leave
-// alone: Node's default is 60000, which is twice the documented request timeout, so
-// a client that opens a connection and dribbles headers holds it for a minute while
-// the 30-second contract says otherwise. The header block is separately bounded by
-// Node's 16 KiB `maxHeaderSize`, so a peer that has not delivered 16 KiB within a
-// third of the request budget is stalled rather than slow. Taking a third leaves the
-// remaining two thirds for the body and guarantees the header phase alone can never
-// consume the whole documented limit. It must also stay at or below
-// REQUEST_TIMEOUT_MS, or Node overrides it.
-const HEADERS_TIMEOUT_MS = 10000;
-
-// Applied as `connectionsCheckingInterval` - how often the server sweeps for
-// connections that have outlived the two timeouts above. Derived, not stated. This
-// matters more than it looks: the sweep is what enforces those timeouts, so Node's
-// 30000 default would let a stalled connection sit up to 30 seconds past its
-// deadline, making a 10-second headers timeout nominal rather than real. One second
-// bounds the enforcement error to a tenth of the smaller timeout, and the sweep
-// itself walks a connection list capped at MAX_CONNECTIONS, so its cost is
-// negligible.
-const CONNECTIONS_CHECKING_INTERVAL_MS = 1000;
-
-// Applied as `maxConnections`: the aggregate cap on sockets this process accepts at
-// once. Derived, not stated, and necessary because nothing else here bounds
-// concurrency - MAX_REQUEST_BYTES bounds one request, so N simultaneous requests are
-// unbounded until N itself is.
-//
-// The arithmetic is measured rather than assumed, and the measurement changed the
-// answer. The worst case is not the request: it is the response. A 1 MiB body holding
-// the full 1000 addresses produces a 6.4 MiB response, because the F-008 error schema
-// repeats `raw_value` in every error alongside the copy in the result, so a large
-// input is amplified on the way out. Peak heap for one such request measured 14.8 MiB
-// on Node 22 with a 55-65 MiB resident baseline. 16 x 14.8 MiB is about 237 MiB, which
-// together with the runtime sits near 300 MiB and leaves real headroom inside the
-// 512 MiB envelope the README documents - V8 does not collect at 100% of the heap, so
-// headroom is a requirement rather than a courtesy. A cap of 32 would put the
-// worst-case product at 472 MiB and leave none, which is why the figure is 16 and not
-// the rounder number.
-//
-// 16 is also the concurrency the README's Cloud Run command passes, so the platform
-// stops dispatching at the same point this process stops accepting, rather than
-// queueing work against a socket that will be refused.
-//
-// A refused connection is closed at the transport layer rather than answered with a
-// status code. That is deliberate: the specification's status catalogue is frozen at
-// 200, 400, 413, 415, and 500, so there is no code available to mean "too busy", and
-// inventing one would break the contract. Note the cap counts idle keep-alive
-// sockets as well as active requests; Node's 5-second keepAliveTimeout default
-// returns those slots without intervention.
-const MAX_CONNECTIONS = 16;
 
 // The inclusive range of a bindable TCP port. Port 0 is included deliberately - it
 // asks the operating system for an ephemeral port, which is how a caller passing
@@ -142,26 +77,37 @@ const MAX_CONNECTIONS = 16;
 const MIN_PORT = 0;
 const MAX_PORT = 65535;
 
+// The five request-target paths this service answers, held as a Set so routing can be
+// a byte-for-byte membership test against the specification's own literals.
+//
+// Why a literal Set rather than a parsed path. The router used to select on
+// `new URL(req.url, 'http://localhost').pathname`, which is WHATWG-normalized: it
+// resolves dot segments, percent-decodes `%2e`, and rewrites `\` to `/` before the
+// comparison happens. Five distinct request targets therefore reached canonical
+// handlers under names the service never published - `/api/../health`,
+// `/%2e%2e/health`, `/x/../api/address`, `/api\address`, and the absolute-form target
+// `http://host/health` all normalized onto an endpoint. Any component in front that
+// authorizes, rate-limits, or routes on the target as sent then disagrees with what
+// this process executed, and the disagreement is exploitable in the direction that
+// matters: the front says "this is not /health" and the service says "this is
+// /health". Comparing the unmodified bytes closes the gap by construction, because
+// there is no transformation left for two spellings to converge through.
+// Source: Technical Specification 7.2.2, 6.3.2.2
+const CANONICAL_PATHS = Object.freeze(
+  new Set(['/api/address', '/api/addresses', '/api/upload', '/health', '/ready'])
+);
+
 // Batch and CSV limits are stated directly by the specification.
 // Source: Technical Specification 6.3.2.5
 const MAX_BATCH_ADDRESSES = 1000;
 const MAX_CSV_ROWS = 1000;
 
-// Derived, not stated: the specification caps items (1000 addresses) and rows
-// (1000 rows) but names no byte ceiling, and a body reader still needs one or an
-// oversize upload would be buffered without bound. 1 KiB per item x the 1000-item
-// limit gives 1048576 bytes, which comfortably admits every legitimate payload -
-// the whole 50-record dataset is 2250 bytes - while bounding memory.
-const MAX_REQUEST_BYTES = 1048576;
-
-// Ceiling on a provider's response body. Derived, not stated, and separate from
-// MAX_REQUEST_BYTES on purpose: they bound different peers, and collapsing them into
-// one number would tie an inbound-request policy to an upstream-response policy that
-// has no reason to move together. A geocoding answer for one address is a few hundred
-// bytes to a few kilobytes, so 1 MiB is three orders of magnitude of headroom and
-// still bounds a body that is wrong rather than large - a proxy error page, a
-// misrouted bulk response, or a compromised endpoint. The figure matches
-// MAX_REQUEST_BYTES only because the same reasoning happens to land in the same place.
+// Ceiling on a provider's response body, and the only byte ceiling in this file:
+// nothing bounds an inbound request by size, because the specification caps a request
+// by items and rows and names no byte limit, so inventing one would change which
+// contract-valid requests are refused. A geocoding answer for one address is a few
+// kilobytes at most, so 1 MiB still only catches a body that is wrong rather than
+// large - a proxy error page, a misrouted bulk response, a compromised endpoint.
 const MAX_PROVIDER_RESPONSE_BYTES = 1048576;
 
 // The bundled dataset and the single column it exposes. The header token is the
@@ -191,10 +137,10 @@ const STAGE_NORMALIZATION = 'normalization';
 const STAGE_GEOCODING = 'geocoding';
 
 // Per-provider request timeout and retry budget. The counts differ because the
-// providers differ: the free government and open-source endpoints are slower but
-// unmetered, so they get a longer timeout and a single retry, while the
-// commercial endpoints are faster but quota-metered, so they get a shorter
-// timeout and one extra attempt.
+// providers do: the free government and open-source endpoints are slower but carry
+// no per-request charge, so they get a longer timeout and a single retry, while the
+// commercial endpoints are faster but metered, so they get a shorter timeout and one
+// extra attempt.
 // Source: Technical Specification 6.3.4.1 (provider matrix), 6.3.5.1 (retries)
 const PROVIDER_SETTINGS = Object.freeze({
   census: Object.freeze({ timeoutMs: 10000, retries: 1 }),
@@ -210,15 +156,15 @@ const PROVIDER_SETTINGS = Object.freeze({
 const PROVIDER_VALUES = Object.freeze(['census', 'nominatim', 'google', 'smartystreets', 'fallback']);
 
 // The fallback chain, in the order the specification fixes. SmartyStreets is
-// deliberately absent: the specified chain is Census -> Nominatim -> Google, and
-// adding a fourth link would invent precedence the specification does not state.
+// deliberately absent: adding a fourth link would invent precedence.
 // Source: Technical Specification 6.3.4.2
 const PROVIDER_FALLBACK_CHAIN = Object.freeze(['census', 'nominatim', 'google']);
 
 // Derived, not stated: the specification fixes retry counts but no backoff
-// interval. 500 ms doubling per attempt spaces a retry far enough to clear a
-// transient provider hiccup while keeping the worst case inside the same order of
-// magnitude as the per-provider timeout.
+// interval. This is the base of an interval that doubles per attempt, and each wait
+// is drawn from the lower half of it (see withRetry), which spaces a retry far
+// enough to clear a transient provider hiccup while keeping the worst case inside
+// the same order of magnitude as the per-provider timeout.
 const RETRY_BASE_DELAY_MS = 500;
 
 // The normalized fields a geocoding query is built from. `zip4` is absent
@@ -229,88 +175,83 @@ const REQUIRED_QUERY_FIELDS = Object.freeze(['street_norm', 'city_norm', 'state_
 
 // Provider failure categories whose fixed message may appear in a response body.
 // The only member is a configuration problem whose message names an environment
-// variable and nothing else, and naming it is the entire point - a caller who gets
-// `missing_credential` still has to be told which credential. Every other category
-// is reported as its token alone, so no provider or runtime text can reach a caller
-// through this route.
+// variable and nothing else, and naming it is the point - a caller told
+// `missing_credential` still has to learn which credential. Every other category is
+// reported as its token alone, so no provider or runtime text reaches a caller here.
 const DISCLOSABLE_PROVIDER_CODES = Object.freeze(['missing_credential']);
 
-// Upper bound on a honored `Retry-After`. Derived, not stated: a provider may ask
-// for a delay longer than this request's whole budget, and waiting it out inside a
-// request that will be abandoned at 30 seconds only postpones a failure the caller
-// is already owed. One minute is comfortably above any plausible transient
-// throttle and comfortably above the request deadline, so a larger value is treated
-// as "not worth waiting for" and the attempt fails immediately instead.
+// Upper bound on a honored `Retry-After`. Derived, not stated: a provider may ask for a
+// delay longer than any request here could survive, and waiting it out inside a request
+// that will be abandoned at 30 seconds only postpones a failure the caller is already
+// owed. One minute is above any plausible transient throttle and twice the whole
+// request budget, so a larger value is treated as not worth waiting for and the attempt
+// fails immediately instead. It is a fixed ceiling rather than a comparison against the
+// time the request has left; see withRetry for why that is sufficient.
 const RETRY_AFTER_CEILING_MS = 60000;
 
-// Nominatim's usage policy requires an identifying User-Agent and caps a client at
-// one request per second. The identifier is a module constant rather than an
-// environment variable, because the specification never names such a variable and
-// inventing a configuration key for it is forbidden.
+// Nominatim's usage policy requires a User-Agent identifying the application. It is
+// a module constant rather than an environment variable, because the specification
+// never names such a variable and inventing a configuration key is forbidden.
 // Source: Technical Specification 6.3.2.3, 6.3.4.1; OSMF Nominatim Usage Policy
 const NOMINATIM_USER_AGENT = 'address-geocoding-service/1.0.0';
 
-// The one-request-per-second floor this process holds itself to. It is a floor and
-// not a guarantee: the policy limit applies to the sum of traffic from the whole
-// application, so a deployment running several instances is over the limit
-// collectively no matter what this constant says. See geocodeWithNominatim for the
-// full note and for the operator obligations that follow from it.
+// The one-request-per-second maximum the policy sets, held here as a per-process
+// floor. Honoring it is not compliance for a deployment: the limit applies to an
+// application's summed traffic, and the policy separately bars a service whose
+// primary function is geocoding from the public instance at all. See
+// geocodeWithNominatim.
 // Source: OSMF Nominatim Usage Policy
 const NOMINATIM_MIN_INTERVAL_MS = 1000;
 
-// Provider endpoints. These are the upstream URLs, not part of this service's own
-// frozen URL surface. All four are module constants for the same reason: the
-// specification's provider configuration names four environment variables and no
-// endpoint override, so an endpoint is a property of the provider rather than a
-// setting, and making one configurable would invent a key the interface never
-// names. Nominatim's is the public OpenStreetMap instance, which is the instance
-// the specification's own free-tier, User-Agent-identified, one-request-per-second
-// description of the provider refers to.
+// Provider endpoints - upstream URLs, not part of this service's own frozen URL surface.
+// All four are module constants because the specification's provider configuration names
+// four environment variables and no endpoint override, so an endpoint is a property of the
+// provider rather than a setting, and making one configurable would invent a key the
+// interface never names. The Nominatim constant names the public OpenStreetMap instance,
+// which this service is not permitted to use; reaching a private one is a deployment-level
+// substitution described on geocodeWithNominatim.
 // Source: Technical Specification 6.3.4.1, 6.3.4.3
 const CENSUS_ENDPOINT = 'https://geocoding.geo.census.gov/geocoder/locations/onelineaddress';
 const NOMINATIM_ENDPOINT = 'https://nominatim.openstreetmap.org/search';
 const GOOGLE_ENDPOINT = 'https://maps.googleapis.com/maps/api/geocode/json';
 const SMARTYSTREETS_ENDPOINT = 'https://us-street.api.smarty.com/street-address';
 
-// The same four endpoints keyed by provider name, so the readiness probe can look one
-// up without a switch that would have to be kept in step with the constants above.
-const PROVIDER_ENDPOINTS = Object.freeze({
-  census: CENSUS_ENDPOINT,
-  nominatim: NOMINATIM_ENDPOINT,
-  google: GOOGLE_ENDPOINT,
-  smartystreets: SMARTYSTREETS_ENDPOINT
-});
+// The valid range of each geographic axis, in decimal degrees. Not stated by the
+// specification, and necessary anyway: `latitude` and `longitude` are declared as
+// numbers, and a number is not a coordinate. A provider that answers 200 with
+// `lat: 999` - a proxy error page rendered as JSON, a units mix-up, a field read from
+// the wrong key - passes a finiteness test and is then emitted as a geocode, so a
+// caller receives a plausible-looking result for a point that does not exist. Bounding
+// the axes is what makes `GeocodeResult` mean what its documentation says.
+// Source: Technical Specification 2.1 F-007 Output Schema
+const LATITUDE_MIN = -90;
+const LATITUDE_MAX = 90;
+const LONGITUDE_MIN = -180;
+const LONGITUDE_MAX = 180;
 
-// The `match_type` vocabulary. The specification pins the key but not its range,
-// and the providers describe match quality in different dialects, so each adapter
-// maps its native signal onto this shared vocabulary.
-//
-// There are three tokens, not two, because two would require inventing evidence.
-// `exact` and `approximate` are claims about how well a result matches the query,
-// and two of the four providers publish nothing that supports such a claim: the
-// Census `locations` interface returns no quality field at all, and Nominatim's
-// `importance` and `place_rank` measure a place's prominence and a search's
-// granularity rather than match quality. Forcing those into `exact`/`approximate`
-// would manufacture a signal from data that does not carry one, which is worse than
-// admitting the absence - a consumer filtering on `exact` would be filtering on
-// noise. `unknown` states the absence instead, and `confidence` is `null` in the
-// same cases for the same reason.
-//
-// This widening is a deliberate, documented divergence: the specification names the
-// key but never enumerates its values, so nothing frozen is being contradicted.
+// The two axis names accepted by toFiniteCoordinate, so a caller cannot pass a third
+// and silently receive no range check at all.
+const AXIS_LATITUDE = 'latitude';
+const AXIS_LONGITUDE = 'longitude';
+
+// The `match_type` vocabulary. The specification pins the key but not its range, so each
+// adapter maps its provider's native signal onto these three tokens. Three rather than
+// two, because two would require inventing evidence: Census publishes no quality field at
+// all, and Nominatim's `importance` and `place_rank` measure prominence and granularity
+// rather than match quality, so `unknown` states that absence - as `confidence` does with
+// `null` - instead of manufacturing a claim a consumer would filter on. Widening the range
+// contradicts nothing frozen, the specification never enumerating its values.
 // Source: Technical Specification 2.1 F-007 Output Schema, 6.3.4.5
 const MATCH_TYPE_EXACT = 'exact';
 const MATCH_TYPE_APPROXIMATE = 'approximate';
 const MATCH_TYPE_UNKNOWN = 'unknown';
 
-// The Google Geocoding API status tokens this adapter recognizes, and whether each
-// one is worth a second attempt. Only `UNKNOWN_ERROR` is: Google documents it as a
-// server error and states that "the request may succeed if you try again". The
-// others are all terminal for this request - `OVER_QUERY_LIMIT` and
-// `OVER_DAILY_LIMIT` report exhausted quota, `REQUEST_DENIED` a key or project
-// problem, and `INVALID_REQUEST` a malformed query. Retrying any of them spends the
-// budget without changing the outcome, and on a metered provider that costs money;
-// treating quota exhaustion as transient also reports it as the wrong failure.
+// The Google Geocoding API status tokens this adapter recognizes, and whether each is
+// worth a second attempt. Only `UNKNOWN_ERROR` is: Google documents it as a server
+// error and states that "the request may succeed if you try again". The others are
+// terminal for this request - exhausted quota, a key or project problem, a malformed
+// query - so retrying them spends the budget, and money on a metered provider,
+// without changing the outcome, while reporting it as the wrong kind of failure.
 // Source: Google Maps Platform Geocoding API, status codes
 const GOOGLE_RETRYABLE_STATUS = Object.freeze(['UNKNOWN_ERROR']);
 const GOOGLE_TERMINAL_STATUS = Object.freeze([
@@ -321,13 +262,12 @@ const GOOGLE_TERMINAL_STATUS = Object.freeze([
 ]);
 
 // Google's `location_type` and `partial_match` are documented match-quality signals,
-// so a mapping from them is grounded in something the provider actually publishes.
-// The NUMBERS below, however, are this service's own: Google publishes an ordered
-// set of location types, not a numeric score, so the 1 / 0.8 / 0.6 / 0.4 spacing is
-// a service-local heuristic chosen to preserve that ordering on the 0..1 scale the
-// common contract requires. It is not calibrated against any other provider's
-// confidence and must not be compared with one. The ordering is Google's; the
-// arithmetic is ours, and is labelled as such wherever it is documented.
+// so a mapping from them is grounded in something the provider publishes. The numbers
+// below are this service's own: Google publishes an ordered set of location types
+// rather than a numeric score, so the 1 / 0.8 / 0.6 / 0.4 spacing is a service-local
+// heuristic preserving that ordering on the 0..1 scale the common contract requires.
+// The ordering is Google's; the arithmetic is ours, and is not calibrated against any
+// other provider's confidence.
 // Source: Technical Specification 6.3.4.5; Google Geocoding API, location_type
 const GOOGLE_CONFIDENCE_BY_LOCATION_TYPE = Object.freeze({
   ROOFTOP: 1,
@@ -336,24 +276,14 @@ const GOOGLE_CONFIDENCE_BY_LOCATION_TYPE = Object.freeze({
   APPROXIMATE: 0.4
 });
 
-// SmartyStreets reports match quality as `metadata.precision`. These are the values
-// its US Street API reference documents, in full and in order: Unknown, then Zip5
-// through Zip9, then Street, Parcel, and Rooftop. A value outside this set is
-// treated as a malformed payload rather than mapped, because an unrecognized
-// precision is a signal this adapter cannot interpret - guessing at it would invent
-// a quality claim.
-//
-// As with Google, the ordering is the provider's and the numbers are ours: Smarty
-// publishes named precision tiers, not a score.
-//
-// Note what the tiers mean, because the naming is misleading. Only `Rooftop` is
-// documented as the structure itself. `Parcel` is the centroid of a property
-// parcel, which Smarty's own guidance warns can sit hundreds of feet from the
-// building and is "inaccurate at best, misleading at worst" on multi-building lots.
-// `Street` is a position interpolated along the street from the house number. The
-// `Zip*` tiers below Zip9 are averages of neighbouring ZIP coordinates. So `Rooftop`
-// is the only tier that identifies a specific structure, and it is the only one
-// mapped to `exact`.
+// SmartyStreets reports match quality as `metadata.precision`. These are the values its US
+// Street API reference documents, in full and in order: Unknown, then Zip5 through Zip9,
+// then Street, Parcel, and Rooftop. A value outside the set is a malformed payload rather
+// than something to map, because guessing at an unrecognized tier would invent a quality
+// claim. As with Google, the ordering is the provider's and the numbers are ours - and only
+// `Rooftop` maps to `exact`, the naming of the rest being misleading: `Parcel` is a centroid
+// Smarty's own guidance warns can sit hundreds of feet from the building, `Street` is
+// interpolated from the house number, and the `Zip*` tiers average neighbouring ZIPs.
 // Source: Smarty US Street API reference (metadata.precision); Smarty geocoding
 // accuracy guidance; Technical Specification 6.3.4.5
 const SMARTYSTREETS_CONFIDENCE_BY_PRECISION = Object.freeze({
@@ -374,17 +304,11 @@ const SMARTYSTREETS_CONFIDENCE_BY_PRECISION = Object.freeze({
 let nominatimLastRequestAt = 0;
 
 // Tail of the Nominatim admission queue: a promise that settles when the caller
-// currently holding the slot has finished waiting out its share of the interval.
-// Each arriving caller chains onto it, which is what makes admission first-in
-// first-out rather than a scramble.
-//
-// A queue is used rather than a shared "next allowed time" because a reservation and
-// a wait are not the same thing. Advancing a timestamp claims a future instant, and a
-// caller that is abandoned mid-wait - a disconnected client, an expired deadline -
-// takes that claim with it, so the interval is spent on a request nobody is waiting
-// for while healthy traffic queues behind it. A queue holds a position rather than an
-// instant, and a position can be handed to the next caller the moment its holder
-// leaves.
+// currently holding the slot has finished waiting out its share of the interval. Each
+// arriving caller chains onto it, which makes admission first-in first-out rather
+// than a scramble. A queue rather than a shared "next allowed time" because a
+// timestamp is a reservation that an abandoned caller carries away with it; see
+// acquireNominatimSlot.
 let nominatimQueueTail = Promise.resolve();
 
 /**
@@ -501,14 +425,11 @@ let nominatimQueueTail = Promise.resolve();
  * implementation must signal failure by rejecting rather than by returning a
  * sentinel value.
  *
- * The contract required is **retry-safety**, not freedom from side effects. Side
- * effects are unavoidable here and are never absent: every implementation is a
- * provider adapter that issues a network request and, for the metered providers,
- * spends quota that a second attempt spends again. Retry-safety means only that
- * repeating the call is correct - it must not depend on state left by a failed
- * attempt, and it must be safe for the same query to reach the provider twice. That
- * is why the retry budget is per-provider and small, and why `withRetry` retries
- * only failures it has classified as possibly transient.
+ * What is required is **retry-safety**, not freedom from side effects: every
+ * implementation is a provider adapter that issues a network request, and a second
+ * attempt sends the same query again - and pays again where the provider charges per
+ * request. Retry-safety means repeating the call must not depend on state left by a
+ * failed attempt.
  *
  * @callback RetryableOperation
  * @returns {Promise<?GeocodeResult>} Resolves with a geocoding result, or with
@@ -516,55 +437,85 @@ let nominatimQueueTail = Promise.resolve();
  * @see Technical Specification 6.3.5.1
  */
 
+/**
+ * The cancellation context one request is processed under.
+ *
+ * @private
+ * @typedef {object} OperationContext
+ * @property {AbortSignal} signal - Aborts when the client disconnects or the request
+ * deadline expires.
+ * @property {function(): ?string} reason - Reports which source aborted:
+ * `client_closed`, `deadline`, or `null` while the request is still live.
+ * @property {function(): void} release - Removes the disconnect listener. The caller
+ * must invoke it once the request is done.
+ * @see Technical Specification 6.3.2.5
+ */
+
+/**
+ * Retry metadata carried by a provider error.
+ *
+ * @private
+ * @typedef {object} ProviderErrorOptions
+ * @property {boolean} [retryable=false] - Whether a second attempt could plausibly
+ * succeed. Defaults to false, because failing closed is safer for a metered upstream.
+ * @property {?number} [retryAfterMs=null] - A server-requested delay in
+ * milliseconds, when one was supplied.
+ * @see Technical Specification 6.3.5.1
+ */
+
+/**
+ * Request headers for one provider call, keyed by header name.
+ *
+ * @private
+ * @typedef {Object<string, string>} ProviderHeaders
+ * @see Technical Specification 6.3.4.1
+ */
+
+/**
+ * Any value `JSON.parse` can produce: an object, an array, a string, a number, a
+ * boolean, or `null`. A JSON document is not required to be an object, so a function
+ * that parses one cannot promise more than this.
+ *
+ * @private
+ * @typedef {(object|Array|string|number|boolean|null)} JsonValue
+ * @see Technical Specification 6.3.3.4
+ */
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 //
-// Everything in this section is marked @private and is deliberately absent from
-// module.exports, so the documented public surface stays exactly the 24 functions
-// and 6 type definitions the specification describes. These are implementation
-// details that several public functions share; factoring them out is what keeps
-// the shared behavior identical everywhere instead of re-derived per call site.
+// These are marked @private and are absent from module.exports, so the 21 private
+// helpers stay out of the generated reference: it documents the 24 specified
+// functions, the 6 wire-schema typedefs, and the RetryableOperation callback that
+// withRetry's signature refers to. They are details several public functions share,
+// and factoring them out keeps that shared behavior identical everywhere instead of
+// re-derived per call site.
 // ---------------------------------------------------------------------------
 
 /**
  * Builds the cancellation context for one request.
  *
- * Two independent things can end an in-flight request early, and they call for
- * opposite responses, so both are represented here and kept distinguishable:
+ * Two things can end an in-flight request early and they call for opposite responses, so
+ * both are represented and kept distinguishable: a client that went away leaves nobody to
+ * answer, so the work stops and nothing is written, while an expired deadline leaves a
+ * client still waiting, so the work stops and the timeout *is* written as a domain
+ * outcome. `signal` fires for either and `reason()` says which, composed with
+ * `AbortSignal.any` so one signal threads through the pipeline.
  *
- * - **The client went away.** Its socket closed before a response was written. There
- *   is nobody left to answer, so the work should stop and no response should be
- *   written. Continuing would spend provider quota and money producing a result that
- *   is discarded.
- * - **The deadline expired.** The client is still waiting but the service has used
- *   its whole budget. The work should stop and a response *should* be written,
- *   reporting the timeout as a domain outcome.
- *
- * The returned `signal` fires for either, and `reason()` says which happened.
- * `AbortSignal.any` composes them so a single signal can be threaded through the
- * pipeline without every layer having to know there are two sources.
- *
- * The disconnect is detected on the **response** stream, not the request stream, and
- * the distinction is load-bearing. `'close'` on an `IncomingMessage` fires as soon as
- * the request stream is destroyed, which happens when its body has been fully read -
- * so every request that supplies a body would appear to disconnect the instant
- * `readJsonBody` finished with it, and the handler would abandon a client that was
- * waiting perfectly happily. `'close'` on the `ServerResponse` fires either when the
- * response completes or when the connection drops, and `writableEnded` separates the
- * two.
- *
- * Reading `req.signal` would be the tidier expression of this, but it exists only on
- * Node 24 and later, while `'close'` behaves the same across every version this may
- * run on. The listener is removed by `release()` so a keep-alive connection serving
- * many requests does not accumulate one listener per request.
+ * The disconnect is detected on the **response** stream rather than the request stream,
+ * and the distinction is load-bearing: `'close'` on an `IncomingMessage` fires once the
+ * request stream is destroyed, which happens as soon as its body has been read, so every
+ * request with a body would appear to disconnect the instant `readJsonBody` finished with
+ * it. `'close'` on the `ServerResponse` fires when the response completes or the
+ * connection drops, and `writableEnded` separates the two. `release()` removes the
+ * listener so a keep-alive connection does not accumulate one per request.
  *
  * @private
  * @param {http.IncomingMessage} req - The inbound request. Unused for cancellation
- * detection, and accepted so the context is constructed from the pair the router has.
+ * detection, and accepted so the context is built from the pair the router has.
  * @param {http.ServerResponse} res - The response whose lifecycle signals a disconnect.
- * @returns {{signal: AbortSignal, reason: function(): ?string, release: function(): void}}
- * The composed signal, a reason reporter returning `client_closed`, `deadline`, or
- * `null`, and a cleanup function the caller must invoke when the request is done.
+ * @returns {OperationContext} The composed signal, the reason reporter, and the
+ * cleanup function the caller must invoke when the request is done.
  * @example
  * const operation = createOperationContext(req, res);
  * try {
@@ -644,15 +595,14 @@ function buildCancelledResult(rawValue, rowIndex, reason) {
  * reached the next `fetch` - which is to say, after paying for the next provider call.
  *
  * @private
- * @param {?object} [operation] - The context from {@link createOperationContext}, or
- * omitted when there is none.
- * @param {AbortSignal} operation.signal - The composed cancellation signal.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - The context from
+ * {@link createOperationContext}, or omitted when there is none.
  * @returns {void}
  * @throws {Error} With `errorType` `geocoding_error` and `retryable` false when the
  * deadline has expired, or `cancelled` set to true when the client disconnected.
  * @example
  * assertOperationActive(operation);
+ * @see Technical Specification 6.3.2.5
  */
 function assertOperationActive(operation) {
   if (operation?.signal?.aborted !== true) {
@@ -729,9 +679,9 @@ function createCancellationError(reason) {
  * Waits for a delay, resolving early by rejection if the signal aborts.
  *
  * Replaces a bare `setTimeout` promise so that no wait in this module is
- * uninterruptible. A pending timer is cleared on abort rather than left to fire
- * into a discarded promise, which is what keeps an abandoned request from holding
- * the event loop open for the remainder of its backoff.
+ * uninterruptible. A pending timer is cleared on abort rather than left to fire into
+ * a discarded promise, which keeps an abandoned request from holding the event loop
+ * open for the remainder of its backoff.
  *
  * @private
  * @param {number} delayMs - Milliseconds to wait. A value of zero or less returns
@@ -741,6 +691,7 @@ function createCancellationError(reason) {
  * @throws {Error} The signal's abort reason, if it aborts before the delay elapses.
  * @example
  * await sleep(500, controller.signal);
+ * @see Technical Specification 6.3.5.1
  */
 function sleep(delayMs, signal) {
   if (signal?.aborted) {
@@ -768,12 +719,12 @@ function sleep(delayMs, signal) {
 /**
  * Builds a typed internal error describing a provider failure.
  *
- * Two properties carry the design. `message` is a message the service is willing
- * to put in a response body: it names the provider and a fixed category, and never
- * embeds provider response text, a request URL, or a runtime exception string,
- * because all three can carry credentials or upstream internals. `retryable` states
- * whether attempting the same call again could plausibly succeed, so
- * {@link withRetry} does not have to guess from a message.
+ * Two properties carry the design. `message` is one the service is willing to put in
+ * a response body: it names the provider and a fixed category, and never embeds
+ * provider response text, a request URL, or a runtime exception string, because all
+ * three can carry credentials or upstream internals. `retryable` states whether the
+ * same call could plausibly succeed again, so {@link withRetry} need not guess from a
+ * message.
  *
  * @private
  * @param {string} provider - The provider that failed: `census`, `nominatim`,
@@ -781,12 +732,7 @@ function sleep(delayMs, signal) {
  * @param {string} code - Stable category token, for example `upstream_status` or
  * `malformed_payload`. Safe to expose and safe to match on.
  * @param {string} message - The redacted, caller-safe explanation.
- * @param {object} [options] - Retry metadata for {@link withRetry}.
- * @param {boolean} [options.retryable=false] - Whether a second attempt could
- * plausibly succeed. Defaults to false, because failing closed is the safer default
- * for a metered upstream.
- * @param {?number} [options.retryAfterMs=null] - A server-requested delay in
- * milliseconds, when one was supplied.
+ * @param {ProviderErrorOptions} [options] - Retry metadata for {@link withRetry}.
  * @returns {Error} The error, carrying `errorType`, `providerName`, `providerCode`,
  * `retryable`, and `retryAfterMs`.
  * @example
@@ -806,38 +752,31 @@ function createProviderError(provider, code, message, options) {
 /**
  * Reads a provider response as JSON, classifying failures and never leaking a body.
  *
- * Every provider call in this module goes through here, which is what makes three
- * behaviors uniform instead of repeated four times with drift:
+ * Every provider call goes through here, which makes four behaviors uniform instead of
+ * repeated four times with drift:
  *
- * 1. **The body is always settled.** On a non-2xx status or an unusable content
- *    type the body is drained and discarded rather than abandoned. An unread body
- *    holds its connection out of the pool, so under a provider outage a service
- *    that abandons bodies leaks sockets exactly when it can least afford to.
- * 2. **Retryability is decided from the status, not from the message.** A timeout,
- *    a 5xx, a 429, or a 408 can plausibly succeed on a second attempt. An
- *    authentication, authorization, or malformed-request status cannot, and
- *    retrying it wastes the request budget and, on a metered provider, money.
- * 3. **Nothing upstream is echoed.** The status number is reported; the response
- *    text is not.
- *
- * A `Retry-After` header on a 429 or 503 is honored, in both its delay-seconds and
- * its HTTP-date forms.
- *
- * 4. **The body is bounded.** A success body is read through a byte ceiling rather
- *    than with `response.json()`, which would buffer whatever the provider chose to
- *    send. This service trusts four upstreams to be correct; it does not need to
- *    trust them to be small, and a compromised, misconfigured, or merely
- *    unlucky-through-a-proxy response is not a reason to exhaust the heap.
+ * 1. **The body is always settled.** An unread body holds its connection out of the
+ *    pool, so a service that abandons bodies leaks sockets during a provider outage.
+ * 2. **Retryability is decided from the status, not the message.** A 5xx, 429 or 408
+ *    can plausibly succeed next time; an authentication or malformed-request status
+ *    cannot, and retrying it wastes the request budget and, on a metered provider,
+ *    money. A `Retry-After` header is honored in both its documented forms.
+ * 3. **Nothing upstream is echoed.** The status number is reported, the response text
+ *    is not.
+ * 4. **The body is bounded.** A success body is read through a byte ceiling rather than
+ *    with `response.json()`, which would buffer whatever the provider chose to send.
  *
  * @private
  * @param {Response} response - The fetch response to read.
  * @param {string} provider - The provider name, used in the redacted message.
  * @param {?AbortSignal} [signal] - The operation signal, used to tell a per-attempt
  * timeout apart from the whole operation ending while the body is being read.
- * @returns {Promise<*>} The parsed JSON payload.
+ * @returns {Promise<JsonValue>} The parsed JSON payload.
  * @throws {Error} A {@link createProviderError} result when the status is not 2xx,
- * the content type is not JSON, the body exceeds 1048576 bytes, or the body is not
- * parseable JSON. A cancellation error when the operation ended mid-read.
+ * the content type does not mention JSON, the response body exceeds 1048576 bytes, or
+ * the body is not parseable JSON. A cancellation error when the operation ended
+ * mid-read. That byte ceiling bounds what an upstream sends to this service and is
+ * unrelated to an inbound request, which has no size limit.
  * @example
  * const payload = await readProviderJson(response, 'census');
  * @see Technical Specification 6.3.5.1
@@ -854,10 +793,13 @@ async function readProviderJson(response, provider, signal) {
     });
   }
 
-  // A JSON content type is required rather than assumed. A proxy or captive portal
-  // that answers 200 with an HTML sign-in page is a real failure mode, and treating
-  // its body as a geocoding result would produce a confidently wrong answer instead
-  // of an error.
+  // The content type has to mention JSON rather than being assumed. This is a
+  // substring test, not media-type parsing: it admits `application/json`,
+  // `application/geo+json` and any vendor JSON type, and it also admits a malformed
+  // header that merely contains the word. What it rejects is the failure mode worth
+  // rejecting - a proxy or captive portal answering 200 with an HTML sign-in page,
+  // whose body read as a geocoding result would be a confidently wrong answer rather
+  // than an error.
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.toLowerCase().includes('json')) {
     await discardResponseBody(response);
@@ -880,15 +822,13 @@ async function readProviderJson(response, provider, signal) {
  *
  * `response.json()` and `response.text()` both buffer to completion, so the size of
  * the allocation is the provider's choice rather than this service's. Streaming the
- * body and counting as it arrives moves that decision back where it belongs, and
- * cancelling on excess releases the connection instead of reading a body already
- * known to be unusable.
+ * body and counting as it arrives moves that decision back, and cancelling on excess
+ * releases the connection instead of reading a body already known to be unusable.
  *
- * A read that is interrupted is classified rather than assumed. Distinguishing an
- * abort from a malformed body matters because the two have opposite remedies: an
- * abort mid-read is a timing failure worth another attempt, while an unreadable body
- * is a provider fault that a second identical request reproduces. Reporting the first
- * as the second is what would silently spend the whole retry budget on nothing.
+ * An interrupted read is classified rather than assumed, because an abort and a
+ * malformed body have opposite remedies: an abort mid-read is a timing failure worth
+ * another attempt, while an unreadable body is a provider fault a second identical
+ * request reproduces.
  *
  * @private
  * @param {Response} response - The response whose body should be read.
@@ -940,30 +880,20 @@ async function readBoundedText(response, provider, signal) {
 /**
  * Classifies a `fetch` or body-read failure into a typed provider error.
  *
- * This is the one place that decides what an interrupted provider call means, and
- * getting it right is what makes the specified retry budgets real. Three outcomes are
- * possible and they are not interchangeable:
+ * This is the one place that decides what an interrupted provider call means, which is what
+ * makes the specified retry budgets real. Three outcomes are possible and are not
+ * interchangeable: the whole operation ended, which is terminal because the budget that
+ * would fund a retry is the budget that ran out; this attempt's own timeout expired, which
+ * is retryable because the next attempt gets a fresh one; or the connection failed - DNS,
+ * TCP, TLS, a reset mid-stream - retryable for the same reason. Telling the first from the
+ * second is possible only because {@link attemptSignal} composes the two signals with
+ * `AbortSignal.any`, so the operation signal still reports whether *it* aborted; the abort
+ * error alone does not carry the distinction.
  *
- * 1. **The whole operation ended** - the client disconnected or the request deadline
- *    expired. Terminal. Retrying is the one case where a retry is guaranteed
- *    pointless, because the budget that would fund it is the budget that ran out.
- * 2. **This attempt's own timeout expired.** Retryable: the next attempt gets a fresh
- *    timeout, which is exactly what the per-provider retry counts are for.
- * 3. **The connection failed** - DNS, TCP, TLS, or a reset mid-stream. Retryable, for
- *    the same reason.
- *
- * Telling 1 from 2 is only possible because {@link attemptSignal} composes the two
- * signals with `AbortSignal.any`, so the composed signal reports that *something*
- * aborted while the operation signal still reports whether *it* did. Consulting the
- * operation signal directly is what recovers the distinction; the abort error alone
- * does not carry it.
- *
- * For outcome 1 this returns the deadline-flavoured cancellation error, because the
- * adapters are handed a signal rather than the context that knows *why* it fired. That
- * is deliberate and lossless: {@link geocodeAddress} consults `operation.reason()`
- * itself and replaces this error with the correctly attributed one, so the only thing
- * this needs to get right is that the failure is terminal rather than retryable. A
- * direct adapter call with no operation has no reason to report anyway.
+ * A terminal outcome returns the deadline-flavoured cancellation error because the adapters
+ * hold a signal rather than the context that knows *why* it fired. That is lossless:
+ * {@link geocodeAddress} consults `operation.reason()` and substitutes the correctly
+ * attributed error, so all this has to get right is terminal versus retryable.
  *
  * @private
  * @param {*} error - Whatever `fetch` or the body read rejected with.
@@ -1004,37 +934,21 @@ function classifyTransportFailure(error, provider, signal) {
 /**
  * Waits for this process's turn to issue a Nominatim request.
  *
- * Nominatim's usage policy caps a client at one request per second, so callers are
- * admitted through a single-slot first-in first-out queue: each one chains onto the
- * previous holder's completion, then waits out whatever remains of the interval since
- * the last request actually went out.
+ * Nominatim's usage policy caps a client at one request per second, so callers are admitted
+ * through a single-slot first-in first-out queue: each chains onto the previous holder's
+ * completion, then waits out whatever remains of the interval since the last request went
+ * out. A queue rather than a shared next-allowed timestamp, because advancing a
+ * module-level instant *reserves* it and a caller abandoned mid-wait carries the
+ * reservation away, spending the interval on a request nobody will issue. A queue holds a
+ * *position*, handed on when its holder leaves - though not before its predecessor settles,
+ * which is when the slot would have come free anyway; releasing on abort would let a run of
+ * cancelled waiters collapse and fire the survivor immediately, the exact breach the queue
+ * prevents. The timestamp is written only on a real acquisition, so an abandoned wait
+ * leaves no trace.
  *
- * **Why a queue rather than a shared next-allowed timestamp.** The timestamp form -
- * advance a module-level instant, then sleep until it - is shorter and wrong in a way
- * that only shows under the conditions the deadline exists for. Advancing the instant
- * *reserves* it, so a caller abandoned mid-wait carries the reservation away with it:
- * the interval is spent on a request nobody will issue, and every healthy caller behind
- * it waits anyway. With a thousand-address batch and a disconnecting client that
- * compounds into minutes of self-inflicted delay for traffic that is still being served.
- * The queue holds a *position* instead, and a position is handed on the moment its
- * holder leaves.
- *
- * **How an abandoned waiter leaves without breaking the spacing.** An aborted caller
- * returns immediately, but the slot it was holding is not released immediately - it is
- * released when the previous holder settles, which is the instant it would have been
- * released anyway. That ordering is the whole trick: the caller stops waiting at once,
- * while the *next* caller still starts no earlier than the interval allows. Releasing on
- * abort instead would let a queue of cancelled waiters collapse and fire the survivor
- * immediately, which is precisely the rate-limit breach the queue exists to prevent.
- *
- * The timestamp is stamped only on a real acquisition, so a wait that is abandoned
- * leaves no trace in the schedule at all.
- *
- * The spacing holds within ONE process. The policy limit applies per application - "the
- * sum of traffic by all your users" - so N instances each honoring one request per
- * second collectively issue N per second and are collectively over it. No in-process
- * queue can fix that; only running a private instance can, which
- * {@link geocodeWithNominatim} records as an operator obligation.
+ * The spacing holds within ONE process: the limit applies per application, so N instances
+ * each honoring it are collectively over it, and the policy in any case bars a service like
+ * this one from the public instance - see {@link geocodeWithNominatim}.
  *
  * @private
  * @param {?AbortSignal} [signal] - The operation signal. When present the wait is
@@ -1107,114 +1021,90 @@ async function acquireNominatimSlot(signal) {
     throw error;
   }
 
-  // Stamped at the moment the request is actually about to go out, not when a turn was
-  // claimed. What this bounds is the spacing of requests this process ISSUES; their
-  // arrival can be marginally closer, because the first request in a run pays for TCP
-  // and TLS setup while later ones reuse a pooled connection - measured at roughly
-  // 36 ms against 17 ms. No client-side scheduler can control that.
+  // Stamped when the request is about to go out, not when a turn was claimed. This
+  // bounds the spacing of requests this process ISSUES; their arrival can be marginally
+  // closer, because the first request in a run pays for TCP and TLS setup while later
+  // ones reuse a pooled connection, and no client-side scheduler controls that.
   nominatimLastRequestAt = Date.now();
   release();
-}
-
-/**
- * Tests whether a provider's endpoint host can be resolved, within its own budget.
- *
- * This is the availability half of the readiness criterion. Checking that a credential
- * is present proves only that configuration is complete, which is a different claim
- * from the one a readiness probe makes: an instance with a perfect `.env` and no route
- * to any provider answers every request with `geocoding_error` while reporting itself
- * ready, and an orchestrator then sends it live traffic.
- *
- * **Why name resolution rather than a real request.** A geocoding call is metered on
- * two of the four providers, so probing with one would spend quota on every readiness
- * check - roughly six an hour per instance under the documented 10-second probe period,
- * multiplied by every instance. It would also need a real address to send, which means
- * inventing one. Resolving the host exercises the part of the path that actually breaks
- * in the failure this catches - DNS, egress policy, a missing private route - and costs
- * the provider nothing. `dns.promises.lookup` is used rather than the resolver API
- * because it consults the host's own configuration, including `/etc/hosts`, which is
- * the same resolution path `fetch` will take.
- *
- * **What it deliberately does not prove.** A resolvable host can still refuse the
- * credential, exhaust its quota, or return errors. Readiness is a routing decision, not
- * a guarantee, and a probe that tried to prove more would either spend quota or take
- * longer than the deadline allows.
- *
- * The timeout is the provider's own configured budget - 10 seconds for Census and
- * Nominatim, 5 for Google and SmartyStreets - rather than a new number, so the worst
- * case for the three-link fallback chain is 25 seconds and stays inside the 30-second
- * request deadline. In practice the chain short-circuits at the first reachable
- * provider.
- *
- * @private
- * @param {string} provider - Provider name, used to select the endpoint and budget.
- * @param {?AbortSignal} [signal] - Operation signal; abandons the probe when the
- * request ends.
- * @returns {Promise<boolean>} True when the host resolved inside the budget.
- * @throws {Error} The cancellation error, when the operation itself ended.
- * @example
- * await isProviderEndpointReachable('census', operation.signal); // true
- * @see Technical Specification 6.3.4.1, 6.3.5.3
- */
-async function isProviderEndpointReachable(provider, signal) {
-  const endpoint = PROVIDER_ENDPOINTS[provider];
-  const budgetMs = PROVIDER_SETTINGS[provider]?.timeoutMs;
-  if (endpoint === undefined || budgetMs === undefined) {
-    return false;
-  }
-
-  // The timeout is raced rather than awaited, and its own controller cancels the
-  // pending timer as soon as the lookup settles. Without that the process would hold a
-  // live timer for the rest of the budget after a probe that already answered, which on
-  // a 10-second budget keeps the readiness handler's work alive long after it returned.
-  const timeoutAbort = new AbortController();
-  const lookup = dns.promises
-    .lookup(new URL(endpoint).hostname)
-    .then(() => true)
-    .catch(() => false);
-  const expiry = sleep(budgetMs, AbortSignal.any([timeoutAbort.signal, ...(signal ? [signal] : [])]))
-    .then(() => false)
-    // Swallowed on purpose: this promise is cancelled in the ordinary case, and an
-    // unhandled rejection from a wait nobody is waiting for is noise, not information.
-    .catch(() => false);
-
-  try {
-    return await Promise.race([lookup, expiry]);
-  } finally {
-    timeoutAbort.abort();
-    // A genuine operation abort is re-raised by the caller through
-    // assertOperationActive, so it is not swallowed by the `catch(() => false)` above.
-  }
 }
 
 /**
  * Issues a provider request, classifying any transport failure.
  *
  * All four adapters call through here so the classification is written once instead of
- * four times. A bare `await fetch(...)` was the gap this closes: its rejection carries
- * no `retryable` flag, so {@link withRetry} saw an unmarked error and stopped after the
- * first attempt - which meant the per-provider retry budgets the specification sets
- * were configured but never actually spent on the failures they exist for.
+ * four times. It is what makes the specified retry budgets reachable: a bare
+ * `await fetch(...)` rejects without a `retryable` flag, and {@link withRetry} stops on
+ * the first unmarked error, so the per-provider retries would be configured yet never
+ * spent on the failures they exist for.
+ *
+ * **Redirects are refused, not followed.** `fetch` defaults to `redirect: 'follow'`,
+ * which means the four compiled-in HTTPS endpoints bound only the *first* hop: a `30x`
+ * from a provider, or from anything able to answer in its place, moves the request to a
+ * host, scheme, and path of the responder's choosing, and the request is reissued there
+ * with its headers. For this client those headers can carry a `Authorization: Basic`
+ * credential, so following a redirect is how a credential leaves the host it was issued
+ * for. `redirect: 'error'` makes the stated fixed-host guarantee actually hold rather
+ * than describe only the opening hop. None of the four provider APIs redirects in normal
+ * operation, so a `30x` here is a signal that something is in the path - which is worth
+ * surfacing as a failure rather than quietly obeying.
+ *
+ * A refused redirect is classified as non-retryable: reissuing the identical request
+ * would receive the identical redirect, so a retry only spends the budget.
  *
  * @private
  * @param {URL} url - The fully built request URL.
  * @param {string} provider - The provider name, used in the redacted message.
  * @param {number} timeoutMs - This provider's per-attempt timeout.
  * @param {?AbortSignal} [signal] - The operation signal, when the caller has one.
- * @param {object} [headers] - Request headers for this provider.
+ * @param {ProviderHeaders} [headers] - Request headers for this provider.
  * @returns {Promise<Response>} The response, whatever its status.
  * @throws {Error} A retryable {@link createProviderError} on a timeout or a connection
- * failure; a cancellation error when the operation itself ended.
+ * failure; a non-retryable one with code `redirect_refused` when the provider answered
+ * with a redirect; a cancellation error when the operation itself ended.
  * @example
  * const response = await fetchProvider(url, 'census', 10000, operation.signal, { Accept: 'application/json' });
  * @see Technical Specification 6.3.5.1
  */
 async function fetchProvider(url, provider, timeoutMs, signal, headers) {
   try {
-    return await fetch(url, { signal: attemptSignal(timeoutMs, signal), headers });
+    return await fetch(url, { signal: attemptSignal(timeoutMs, signal), headers, redirect: 'error' });
   } catch (error) {
+    // `redirect: 'error'` rejects with a TypeError that carries no status, so it would
+    // otherwise be classified as an unrecognized transport fault. Naming it gives the
+    // condition its own stable token and keeps it out of the retry budget. The location
+    // the provider tried to send us to is deliberately not repeated: it is upstream-
+    // controlled text, and this service's messages carry no upstream content.
+    if (isRedirectRefusal(error, signal)) {
+      return Promise.reject(
+        createProviderError(provider, 'redirect_refused', `${provider} answered with a redirect, which is not followed.`)
+      );
+    }
     throw classifyTransportFailure(error, provider, signal);
   }
+}
+
+/**
+ * Reports whether a failed `fetch` failed because it refused to follow a redirect.
+ *
+ * There is no error code to test for - `redirect: 'error'` surfaces as a generic
+ * `TypeError` whose `cause` names the reason - so the check is a narrow inspection of
+ * that cause, guarded so a genuine abort is never misread as a redirect.
+ *
+ * @private
+ * @param {*} error - Whatever `fetch` rejected with.
+ * @param {?AbortSignal} [signal] - The signal in force, used to rule out a cancellation.
+ * @returns {boolean} True when the rejection was a refused redirect.
+ * @example
+ * isRedirectRefusal(new TypeError('fetch failed', { cause: new Error('unexpected redirect') })); // true
+ * @see Technical Specification 6.3.4.1
+ */
+function isRedirectRefusal(error, signal) {
+  if (error?.name === 'AbortError' || signal?.aborted === true) {
+    return false;
+  }
+  const causeMessage = String(error?.cause?.message ?? '');
+  return /redirect/i.test(causeMessage) || /redirect/i.test(String(error?.message ?? ''));
 }
 
 /**
@@ -1230,6 +1120,7 @@ async function fetchProvider(url, provider, timeoutMs, signal, headers) {
  * @returns {Promise<void>} Resolves once the body has been released.
  * @example
  * await discardResponseBody(response);
+ * @see Technical Specification 6.3.5.1
  */
 async function discardResponseBody(response) {
   try {
@@ -1253,6 +1144,7 @@ async function discardResponseBody(response) {
  * @example
  * isRetryableStatus(503); // true
  * isRetryableStatus(401); // false
+ * @see Technical Specification 6.3.5.1
  */
 function isRetryableStatus(status) {
   return status === 408 || status === 429 || status >= 500;
@@ -1264,14 +1156,12 @@ function isRetryableStatus(status) {
  * Accepts both forms the HTTP specification defines: a delay in seconds, and an
  * HTTP date. A date already in the past yields zero rather than a negative delay.
  *
- * A valid header is reported at its face value however long it is, and `null` means
- * only that there was no usable header - absent, blank, or unparseable. The
- * difference matters and used to be lost: clamping a long delay to `null` made a
- * provider saying "come back in five minutes" indistinguishable from a provider
- * saying nothing, and the caller then retried after 500 ms into a quota it had just
- * been told to stop hitting. Deciding whether a delay is affordable belongs to
- * {@link withRetry}, which is the only code that knows the remaining budget; this
- * function's job is to report what was asked for.
+ * A valid header is reported at face value however long it is, and `null` means only
+ * that there was no usable header - absent, blank, or unparseable. Keeping those apart
+ * is the point: clamping a long delay to `null` would make a provider saying "come
+ * back in five minutes" indistinguishable from one saying nothing, and the caller
+ * would then retry after a few hundred milliseconds into a quota it had just been told
+ * to stop hitting. Whether a delay is affordable is {@link withRetry}'s decision.
  *
  * @private
  * @param {?string} headerValue - The raw header value, or `null` when absent.
@@ -1282,6 +1172,7 @@ function isRetryableStatus(status) {
  * parseRetryAfter('300');  // 300000 - reported, not clamped
  * parseRetryAfter(null);   // null
  * parseRetryAfter('soon'); // null
+ * @see Technical Specification 6.3.5.1
  */
 function parseRetryAfter(headerValue) {
   if (typeof headerValue !== 'string' || headerValue.trim() === '') {
@@ -1300,7 +1191,8 @@ function parseRetryAfter(headerValue) {
 }
 
 /**
- * Converts a provider-supplied coordinate to a finite number, or reports failure.
+ * Converts a provider-supplied coordinate to a number inside its axis range, or reports
+ * failure.
  *
  * Providers disagree on the wire type - Census sends JSON numbers, Nominatim sends
  * decimal strings - so a conversion is unavoidable. What matters is what happens
@@ -1309,16 +1201,29 @@ function parseRetryAfter(headerValue) {
  * JSON as `null`. Either would leave a caller holding a plausible-looking result
  * built from a missing value, so both are rejected here instead.
  *
+ * Finiteness alone is not enough, which is why the axis is a required argument.
+ * `latitude: 999` is finite and is not a place, so a finiteness test on its own would
+ * emit it as a geocode. The range is therefore checked against the axis the value belongs
+ * to - latitude within ±90, longitude within ±180 - so an out-of-range value is
+ * refused here and classified upstream as a malformed payload rather than published.
+ * The bounds are inclusive: ±90 latitude are the poles and ±180 longitude is the
+ * antimeridian, all of which are real coordinates.
+ *
  * @private
  * @param {*} value - The raw coordinate as the provider supplied it.
- * @returns {?number} The finite number, or `null` when the value cannot be one.
+ * @param {string} axis - Which axis this value is, `latitude` or `longitude`. Selects
+ * the range; an unrecognized axis returns `null` rather than skipping the check.
+ * @returns {?number} The number, or `null` when the value cannot be a coordinate on
+ * that axis.
  * @example
- * toFiniteCoordinate('40.71'); // 40.71
- * toFiniteCoordinate(null);    // null, not 0
- * toFiniteCoordinate('');      // null, not 0
+ * toFiniteCoordinate('40.71', 'latitude');  // 40.71
+ * toFiniteCoordinate(null, 'latitude');     // null, not 0
+ * toFiniteCoordinate('', 'longitude');      // null, not 0
+ * toFiniteCoordinate(999, 'latitude');      // null - finite, but not a latitude
+ * toFiniteCoordinate(-82.61, 'longitude');  // -82.61
  * @see Technical Specification 2.1 F-007 Output Schema
  */
-function toFiniteCoordinate(value) {
+function toFiniteCoordinate(value, axis) {
   // Guarded before Number() rather than after, because Number(null) and Number('')
   // are both 0 and would survive a finiteness check.
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
@@ -1328,24 +1233,35 @@ function toFiniteCoordinate(value) {
     return null;
   }
   const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  if (!Number.isFinite(parsed)) {
+    return null;
+  }
+
+  // Failing closed on an unknown axis rather than returning the unchecked number. A
+  // typo in a call site would otherwise disable the range check for that axis silently,
+  // which is the same class of defect this function exists to prevent.
+  if (axis === AXIS_LATITUDE) {
+    return parsed >= LATITUDE_MIN && parsed <= LATITUDE_MAX ? parsed : null;
+  }
+  if (axis === AXIS_LONGITUDE) {
+    return parsed >= LONGITUDE_MIN && parsed <= LONGITUDE_MAX ? parsed : null;
+  }
+  return null;
 }
 
 /**
  * Reduces a provider failure to a phrase that is safe to put in a response body.
  *
- * This is the disclosure boundary for the geocoding stage, and it works by
- * allowlist rather than by filtering. Three kinds of thing can arrive here:
+ * This is the disclosure boundary for the geocoding stage, and it works by allowlist
+ * rather than by filtering. Three kinds of thing arrive here:
  *
- * - A configuration failure this module raised, whose message names the variable
- *   the operator has to set. That message is the whole value of the error, so it is
- *   passed through - a variable name is the fix, not a secret.
- * - Any other typed provider failure, which is reduced to its category token.
- *   `nominatim answered HTTP 503` is already redacted, but the token alone is
+ * - A configuration failure this module raised, whose message names the variable the
+ *   operator has to set. That message is passed through: a variable name is the fix,
+ *   not a secret.
+ * - Any other typed provider failure, reduced to its category token. The token is
  *   stabler for a caller to match on and cannot drift into carrying detail.
- * - An untyped error, meaning something threw that this module did not construct -
- *   a programming fault, or a runtime failure inside the adapter. Its message is
- *   discarded outright, because a JSON parse failure quotes the bytes it choked on
+ * - An untyped error - something threw that this module did not construct. Its message
+ *   is discarded outright, because a JSON parse failure quotes the bytes it choked on
  *   and a `TypeError` names internal properties.
  *
  * @private
@@ -1373,16 +1289,20 @@ function describeProviderFailure(error) {
  * Classifies a non-`OK` Google Geocoding API status into a typed error.
  *
  * Only `UNKNOWN_ERROR` is marked retryable, because it is the only status Google
- * documents as possibly succeeding on a second attempt. An unrecognized token is
- * not echoed back - a status this adapter does not know is upstream text of unknown
- * provenance, and the frozen documented tokens are the only ones safe to repeat.
+ * documents as possibly succeeding on a second attempt. An unrecognized token is not
+ * echoed back: a status this adapter does not know is upstream text of unknown
+ * provenance, and the documented tokens are the only ones safe to repeat.
  *
  * @private
  * @param {*} status - The `status` member of the Google response payload.
- * @returns {Error} A typed provider error ready to throw.
+ * @returns {Error} A typed provider error, returned rather than thrown, for the caller
+ * to throw.
  * @example
- * throw classifyGoogleStatus('OVER_QUERY_LIMIT');
- * // Error: google answered status OVER_QUERY_LIMIT. (retryable: false)
+ * const error = classifyGoogleStatus('OVER_QUERY_LIMIT');
+ * // error.message      === 'google answered status OVER_QUERY_LIMIT.'
+ * // error.errorType    === 'geocoding_error'
+ * // error.providerCode === 'upstream_rejected'
+ * // error.retryable    === false
  * @see Technical Specification 6.3.4.1
  */
 function classifyGoogleStatus(status) {
@@ -1406,36 +1326,59 @@ function classifyGoogleStatus(status) {
 // ---------------------------------------------------------------------------
 
 /**
- * Creates the HTTP server, applies its timeouts and connection cap, and binds the
- * port.
+ * Creates the HTTP server, applies the request timeout, and binds the port.
  *
  * The server is returned rather than only started so that a caller can inspect
  * the bound address or close it. The process writes nothing to standard output on
  * startup; confirm the service is live with a request to `/health`.
  *
- * Four connection-level settings are passed at construction rather than assigned
- * afterwards. `connectionsCheckingInterval` is read once when the server is created
- * and cannot be changed later, so assigning it to an existing server has no effect,
- * and passing all four together keeps the set visibly consistent:
+ * One connection-level setting is applied, the one the specification states:
+ * `requestTimeout` 30000 ms, the time allowed to receive a complete request. It is the only
+ * transport setting this file passes, because the specification states this one limit and
+ * no other, and adding a socket cap or a sweep interval of our own would change which
+ * requests this service refuses and how. Node derives `headersTimeout` from it - both read
+ * 30000 ms on the created server - and leaves every other setting at its own default;
+ * `maxConnections` is therefore unset, so this process caps no number of sockets.
  *
- * - `requestTimeout` 30000 ms - the time allowed to receive a complete request.
- * - `headersTimeout` 10000 ms - the time allowed to receive the headers alone.
- * - `connectionsCheckingInterval` 1000 ms - how often the two above are enforced.
- * - `maxConnections` 16 - the aggregate socket cap.
+ * A failure to bind - another process holds the port, the address is unavailable - is
+ * **not** raised by this call: `listen()` has been called when the server is returned but
+ * the socket is not yet bound, so that failure arrives asynchronously as the server's
+ * `error` event, and a caller who needs to know listens for it, and for `'listening'` to
+ * learn that binding succeeded.
+ *
+ * **The one response this service does not author.** When `requestTimeout` expires - or
+ * the `headersTimeout` Node derives from it - Node's HTTP layer writes a minimal
+ * `408 Request Timeout`
+ * of its own and closes the socket. That response never reaches {@link routeRequest}
+ * or {@link sendJson}, so three things documented elsewhere do not hold for it: it is
+ * not JSON, it does not carry `Content-Type: application/json`, and it does not carry
+ * the `Cache-Control` and `X-Content-Type-Options` headers `sendJson` sets. `408` is
+ * also outside the specification's 200/400/413/415/500 catalogue.
+ *
+ * This is a deliberate trade rather than an oversight. The alternative is to abandon
+ * Node's own timeout enforcement and re-implement it per socket, which would replace a
+ * runtime-maintained guarantee with a hand-rolled one for the sake of the response
+ * format on a request the client failed to finish sending. The exception is therefore
+ * documented, and it is one of the reasons the security headers a deployment depends
+ * on belong at the TLS or authenticating proxy in front of this process as well as
+ * here - a proxy asserts them on every byte that leaves the edge, including this one.
  *
  * @param {number} [port] - Port to bind. Falls back to the `PORT` environment
  * variable and then to 8000.
- * @returns {http.Server} The listening server instance.
+ * @returns {http.Server} The server, with `listen()` already called. It is not yet
+ * listening: `'listening'` fires once the port is bound.
  * @throws {RangeError} When the resolved port is not an integer between 0 and 65535.
- * Thrown synchronously, before any socket is opened.
- * @throws {Error} When the port cannot be bound, for example because another
- * process already holds it. That failure is asynchronous and surfaces as the
- * server's `error` event rather than as a throw from this call.
+ * Thrown synchronously, before any socket is opened. This is the only failure this
+ * call raises.
  * @example
  * const server = startServer(8000);
+ * server.on('error', () => { process.exitCode = 1; });
  * // curl -s -i http://localhost:8000/health
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
+ * // Content-Length: 15
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * // {"status":"ok"}
  * @see Technical Specification 6.3.2.5, 8.1.2.3
  */
@@ -1446,25 +1389,23 @@ function startServer(port) {
   const fromEnvironment = typeof process.env.PORT === 'string' ? process.env.PORT.trim() : '';
   const resolvedPort = port ?? (fromEnvironment === '' ? DEFAULT_PORT : Number(fromEnvironment));
 
-  // Validated here rather than left to the socket layer. `PORT=eight thousand`
-  // resolves to NaN, and a NaN or out-of-range port produces a low-level error whose
-  // text and origin are Node's rather than this service's; checking first makes the
-  // failure deterministic and keeps the diagnosis in one place. The offending value
-  // is not repeated - PORT is operator-supplied configuration, and the operator has
-  // it.
+  // Validated here rather than left to the socket layer: `PORT=eight thousand` resolves
+  // to NaN, and a NaN or out-of-range port produces a low-level error whose text and
+  // origin are Node's rather than this service's. The offending value is not repeated -
+  // PORT is operator-supplied configuration, and the operator has it.
   if (!Number.isInteger(resolvedPort) || resolvedPort < MIN_PORT || resolvedPort > MAX_PORT) {
     throw new RangeError(`PORT must be an integer between ${MIN_PORT} and ${MAX_PORT}.`);
   }
 
   const server = http.createServer(
     {
-      // Honors the specified 30-second request timeout without a WSGI server, and
-      // bounds the header phase well inside it. Both are enforced by a sweep whose
-      // interval has to be small relative to them or they are advisory only.
+      // Honors the specified 30-second request timeout without a WSGI server. It is the
+      // only transport setting this file passes; the specification states this one limit
+      // and no other. Node derives `headersTimeout` from it, so the header phase is
+      // bounded by the same 30 s without a second number being invented here - and when
+      // either expires the 408 Node writes is its own, not one sendJson authored.
       // Source: Technical Specification 6.3.2.5
-      requestTimeout: REQUEST_TIMEOUT_MS,
-      headersTimeout: HEADERS_TIMEOUT_MS,
-      connectionsCheckingInterval: CONNECTIONS_CHECKING_INTERVAL_MS
+      requestTimeout: REQUEST_TIMEOUT_MS
     },
     (req, res) => {
       // routeRequest is asynchronous. A rejected promise here would become an
@@ -1482,12 +1423,6 @@ function startServer(port) {
     }
   );
 
-  // The one setting of the four that is a plain property rather than a constructor
-  // option. Beyond it Node closes new sockets immediately, which is backpressure at
-  // the transport layer - the only layer where it can be expressed, since the frozen
-  // status catalogue has no code meaning "too busy".
-  server.maxConnections = MAX_CONNECTIONS;
-
   server.listen(resolvedPort);
   return server;
 }
@@ -1501,26 +1436,61 @@ function startServer(port) {
  * endpoint: the 200/400/413/415/500 catalogue describes outcomes of a *matched*
  * endpoint and is not exhaustive of routing failures.
  *
+ * Selection is a byte-for-byte comparison of the **unmodified** request target
+ * against {@link CANONICAL_PATHS}, after removing only the query or fragment. No
+ * normalization of any kind is applied, so a target is routed under exactly the name
+ * it arrived as. Dot segments, percent-encoded dot segments, backslashes, absolute-form
+ * targets, the asterisk-form target, and a trailing separator are all simply
+ * non-members and get 404 - not because each is special-cased, but because none of
+ * them is one of the five published literals.
+ *
  * @param {http.IncomingMessage} req - The inbound request.
  * @param {http.ServerResponse} res - The response to write.
  * @returns {Promise<void>} Resolves once the response has been written.
  * @example
  * // curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/nope
  * // 404
+ * @example
+ * // A dot-segment alias of a real endpoint is not the endpoint:
+ * // curl -s -o /dev/null -w '%{http_code}' --path-as-is http://localhost:8000/api/../health
+ * // 404
  * @see Technical Specification 7.2.2, 6.3.2.2
  */
 async function routeRequest(req, res) {
-  // Only the pathname selects a handler; no documented endpoint takes a query
-  // string. The fixed base is required because req.url is origin-relative, and
-  // using a literal base rather than the Host header keeps a hostile or malformed
-  // Host from throwing here.
-  const { pathname } = new URL(req.url, 'http://localhost');
+  // The request target exactly as the client sent it. `req.url` is Node's
+  // origin-form target and is deliberately not passed through `new URL(...)`: that
+  // constructor is a normalizer, and normalizing here is what let five spellings alias
+  // an endpoint. See CANONICAL_PATHS for the aliases this closes.
+  const target = typeof req.url === 'string' ? req.url : '';
+
+  // Only the query or fragment is separated off, because no documented endpoint takes
+  // one and `/health?x=1` is still a request for `/health`. `search` finds whichever
+  // delimiter appears first, so a `#` inside a query string cannot truncate it early.
+  // Everything to the left is compared as-is - no decoding, no segment resolution.
+  const delimiterAt = target.search(/[?#]/);
+  const rawPath = delimiterAt === -1 ? target : target.slice(0, delimiterAt);
+
   const method = req.method;
+
+  // A target that is not one of the five published literals is refused here, before
+  // any per-request state exists. Doing it in one place rather than as a fallthrough is
+  // what makes the byte-for-byte rule single-sourced: the individual comparisons below
+  // are exact too, but this is the check that can be read and audited on its own.
+  //
+  // The refused target is reported as itself rather than as a canonicalized guess, so
+  // the body names what the client actually sent. That is the diagnostic value of the
+  // message, and it is safe to reflect: sendJson JSON-encodes it and sets
+  // `X-Content-Type-Options: nosniff`, so a reflected target cannot be re-interpreted
+  // as anything but JSON.
+  if (!CANONICAL_PATHS.has(rawPath)) {
+    sendJson(res, 404, { message: `No route matches ${method} ${rawPath}.` });
+    return;
+  }
 
   // The liveness probe is answered without a cancellation context. It performs no
   // I/O, so a deadline could never fire and a controller would be pure overhead on
   // the one endpoint an orchestrator calls most often.
-  if (method === 'GET' && pathname === '/health') {
+  if (method === 'GET' && rawPath === '/health') {
     handleGetHealth(req, res);
     return;
   }
@@ -1531,24 +1501,27 @@ async function routeRequest(req, res) {
   // removed on every path including a thrown one.
   const operation = createOperationContext(req, res);
   try {
-    if (method === 'POST' && pathname === '/api/address') {
+    if (method === 'POST' && rawPath === '/api/address') {
       await handlePostAddress(req, res, operation);
       return;
     }
-    if (method === 'POST' && pathname === '/api/addresses') {
+    if (method === 'POST' && rawPath === '/api/addresses') {
       await handlePostAddresses(req, res, operation);
       return;
     }
-    if (method === 'POST' && pathname === '/api/upload') {
+    if (method === 'POST' && rawPath === '/api/upload') {
       await handlePostUpload(req, res, operation);
       return;
     }
-    if (method === 'GET' && pathname === '/ready') {
+    if (method === 'GET' && rawPath === '/ready') {
       await handleGetReady(req, res, operation);
       return;
     }
 
-    sendJson(res, 404, { message: `No route matches ${method} ${pathname}.` });
+    // A canonical path reached with a method it does not serve - `GET /api/address`,
+    // for instance. Same status and same message shape as an unknown path, because
+    // from a caller's side both are "no endpoint answers this".
+    sendJson(res, 404, { message: `No route matches ${method} ${rawPath}.` });
   } finally {
     operation.release();
   }
@@ -1609,14 +1582,37 @@ function countStructuralSeparators(chunk, state) {
 /**
  * Writes a JSON response with the given status code.
  *
- * Every response this service produces passes through here, which is what makes
- * the JSON-only response constraint structural rather than a convention: there is
- * no other writer. The `Content-Type` is `application/json` with no charset
- * parameter, because JSON is defined as UTF-8.
+ * Every response this service's *application* code produces passes through here,
+ * which is what makes the JSON-only response constraint structural rather than a
+ * convention: there is no other application writer. The `Content-Type` is
+ * `application/json` with no charset parameter, because JSON is defined as UTF-8.
+ *
+ * Two response headers beyond the content description are set here rather than at
+ * each call site, so no endpoint can be added later that forgets them:
+ *
+ * - **`Cache-Control: no-store`.** Request and response bodies carry postal addresses
+ *   and precise coordinates, which is location data about identifiable premises. Absent
+ *   an explicit directive, an intermediary or client is entitled to retain a `200`
+ *   response, so the directive is what keeps that data out of shared caches and
+ *   on-disk histories.
+ * - **`X-Content-Type-Options: nosniff`.** Several response bodies reflect
+ *   caller-supplied text - `raw_value`, the unmatched request target in a 404 - and
+ *   without this a browser may disregard `application/json` and re-interpret the body
+ *   as a type of its own choosing.
+ *
+ * **One documented exception, and it is not reachable from here.** Node's own
+ * `requestTimeout`, and the `headersTimeout` it derives from that value, are enforced by
+ * the HTTP layer below this function: when either expires, Node writes a minimal
+ * `408 Request Timeout` itself
+ * and closes the socket. That response does not pass through `sendJson`, so it carries
+ * neither a JSON body nor either header above. It cannot be intercepted without
+ * abandoning Node's timeout enforcement, so it is documented rather than papered
+ * over - and it is a further reason the headers a deployment relies on should also be
+ * asserted at the TLS or authenticating proxy in front. See {@link startServer}.
  *
  * @param {http.ServerResponse} res - The response to write.
  * @param {number} statusCode - HTTP status code: 200, 400, 404, 413, 415, or 500.
- * @param {object} payload - Any JSON-serializable value.
+ * @param {JsonValue} payload - Any JSON-serializable value.
  * @returns {void}
  * @throws {TypeError} When `payload` contains a circular reference and cannot be
  * serialized.
@@ -1624,20 +1620,26 @@ function countStructuralSeparators(chunk, state) {
  * sendJson(res, 200, { status: 'ok' });
  * // HTTP/1.1 200 OK
  * // Content-Type: application/json
+ * // Content-Length: 15
+ * // Cache-Control: no-store
+ * // X-Content-Type-Options: nosniff
  * // {"status":"ok"}
  * @see Technical Specification 6.3.3.4
  */
 function sendJson(res, statusCode, payload) {
-  // Serialized once, and the string is handed to res.end() rather than converted to
-  // a Buffer first. A large batch response is the biggest single allocation this
-  // service makes, and Buffer.from would hold a second full-size copy of it purely to
-  // measure the length. Buffer.byteLength measures the same bytes without allocating,
-  // and res.end encodes the string as UTF-8 directly into the socket, so the peak is
-  // one copy instead of two.
+  // The string is handed to res.end() rather than converted to a Buffer first. A large
+  // batch response is the biggest single allocation this service makes, and Buffer.from
+  // would hold a second full-size copy of it purely to measure the length, which
+  // Buffer.byteLength measures without allocating.
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
-    'Content-Length': Buffer.byteLength(body, 'utf8')
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+    // Applied to every status, not only to 200. An error body names the address that
+    // failed, so a 400 or a 500 is as sensitive as a success, and a 404 reflects the
+    // target that was asked for.
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
   });
   res.end(body, 'utf8');
 }
@@ -1645,43 +1647,35 @@ function sendJson(res, statusCode, payload) {
 /**
  * Reads and parses a JSON request body.
  *
- * The media type is checked before a single byte is buffered, and two limits are
- * enforced while streaming, so an oversize payload is rejected as it arrives rather
- * than after it has been held in memory:
+ * The media type is checked before a byte is buffered, and the one documented limit a
+ * streaming read can apply is applied as the bytes arrive: structural separators are
+ * counted while they stream, and the body stops being retained once there are more than a
+ * batch of 1000 addresses could contain. Counting during the read is what keeps an
+ * over-limit batch from being materialized first - `JSON.parse` would turn a hundred
+ * thousand elements into strings before the array-length check could refuse them. It is a
+ * coarse pre-filter that allows a separator of slack and does not distinguish array
+ * elements from object members; the authoritative check is the array-length test in
+ * {@link handlePostAddresses}.
  *
- * - **Bytes.** The body is refused past 1048576 bytes.
- * - **Cardinality.** Structural separators are counted as bytes arrive, and the read
- *   is abandoned once there are more than a batch of 1000 addresses could contain.
- *
- * The second limit exists because the byte ceiling alone does not bound item count.
- * 1048576 bytes of `"a",` is roughly 262000 array elements, all of which
- * `JSON.parse` would materialize as strings - and the array-length check that
- * enforces the documented limit runs only after that. Counting separators first
- * refuses the payload before it becomes objects.
- *
- * The separator count is a coarse pre-filter and not the limit itself. It allows one
- * separator of slack beyond the 999 that 1000 addresses need, so a legitimate
- * full-size batch carrying another key is not refused, and it makes no attempt to
- * distinguish array elements from object members. The exact, authoritative check
- * remains the array-length test in {@link handlePostAddresses}; this only guarantees
- * that whatever reaches it is small enough to hold in memory.
- *
- * A refused body is drained to its end before the refusal is raised. That is what
- * makes the 413 readable: responding while the client is still uploading tears the
- * connection down mid-write, and the peer then reports a reset rather than the status.
- * Draining retains nothing and is bounded by the same byte allowance.
+ * There is no byte ceiling, because the specification limits a request by items and rows
+ * and names no size in bytes. What bounds the read is the specified 30-second
+ * `requestTimeout`. A refused body is drained before the refusal is raised, which is what
+ * makes the 413 readable: answering mid-upload tears the connection down and the peer
+ * reports a reset rather than the status.
  *
  * @param {http.IncomingMessage} req - The inbound request.
- * @returns {Promise<object>} The parsed JSON value.
+ * @returns {Promise<JsonValue>} Whatever the body parsed to. A JSON document need not
+ * be an object, so a caller expecting one has to check: the handlers do.
  * @throws {Error} With `status` 415 when `Content-Type` is not
- * `application/json`; with `status` 413 when the body exceeds 1048576 bytes or
- * carries more separators than a 1000-address batch can; with `status` 400 when the
- * body is empty or is not valid JSON.
+ * `application/json`; with `status` 413 when the body carries more separators than a
+ * 1000-address batch can; with `status` 400 when the body is empty or is not valid
+ * JSON.
  * @example
- * // curl -s -X POST http://localhost:8000/api/address \
- * //   -H 'Content-Type: application/json' \
- * //   -d '{"address":"2763 Bell Rd ,Mansfield,OH, 44904-9759"}'
- * const payload = await readJsonBody(req); // { address: '2763 Bell Rd ,...' }
+ * // For a request whose body is
+ * //   {"address":"2763 Bell Rd ,Mansfield,OH, 44904-9759"}
+ * // sent with Content-Type: application/json
+ * const payload = await readJsonBody(req);
+ * // { address: '2763 Bell Rd ,Mansfield,OH, 44904-9759' }
  * @see Technical Specification 6.3.2.5, 6.3.3.4
  */
 async function readJsonBody(req) {
@@ -1691,63 +1685,40 @@ async function readJsonBody(req) {
   }
 
   let chunks = [];
-  let received = 0;
   let refusal = null;
-  let discarded = 0;
   const separators = { count: 0, inString: false, escaped: false };
   for await (const chunk of req) {
-    // Once a limit has tripped, later chunks are counted and dropped rather than
-    // retained. See the note below for why the read continues at all.
+    // Once the limit has tripped, later chunks are dropped rather than retained. See
+    // the note below for why the read continues at all.
     if (refusal !== null) {
-      discarded += chunk.length;
-      if (discarded > MAX_REQUEST_BYTES) {
-        break;
-      }
       continue;
     }
 
-    received += chunk.length;
-    if (received > MAX_REQUEST_BYTES) {
-      refusal = Object.assign(new Error(`Request body exceeds the ${MAX_REQUEST_BYTES} byte limit.`), {
-        status: 413
-      });
-    } else if (countStructuralSeparators(chunk, separators) > MAX_BATCH_ADDRESSES) {
-      // Counted before the chunk is retained, so the refusal is decided on the chunk
-      // that crosses the bound rather than after the whole body has been collected.
+    // Counted before the chunk is retained, so the refusal is decided on the chunk
+    // that crosses the bound rather than after the whole body has been collected.
+    if (countStructuralSeparators(chunk, separators) > MAX_BATCH_ADDRESSES) {
       refusal = Object.assign(new Error(`Request body exceeds the limit of ${MAX_BATCH_ADDRESSES} addresses.`), {
         status: 413
       });
-    } else {
-      chunks.push(chunk);
+      // Released the instant the refusal is decided, which is the point of deciding
+      // early: from here on the request occupies no memory proportional to its size.
+      chunks = null;
       continue;
     }
 
-    // Everything collected so far is released the instant the refusal is decided,
-    // which is the whole point of deciding early: from here on the request occupies
-    // no memory proportional to its size.
-    chunks = null;
+    chunks.push(chunk);
   }
 
   if (refusal !== null) {
-    // Why the loop kept reading after deciding to refuse. Answering while the client
-    // is still sending means the runtime tears the connection down with the upload in
-    // flight, and a peer whose write fails that way reports a reset instead of the
-    // 413 - the status is sent and never read, which is worse than useless because the
-    // caller cannot tell a size refusal from a crash. Draining to the end of the body
-    // first lets the response go back over a connection that closes normally.
-    //
-    // Draining costs no retained memory, only time on bytes already in flight, and it
-    // is bounded twice: the peer must finish within the same byte allowance the body
-    // itself had, and `requestTimeout` bounds the whole receipt regardless. A caller
-    // that keeps sending past the allowance has ignored a documented limit twice over,
-    // and the loop above stops reading - a reset is then the honest outcome.
+    // Why the loop kept reading after deciding to refuse: answering while the client is
+    // still sending tears the connection down mid-upload, and a peer whose write fails
+    // that way reports a reset rather than the 413, so the caller cannot tell a size
+    // refusal from a crash. Draining first lets the response go back over a connection
+    // that closes normally, retains nothing, and is bounded by `requestTimeout`.
     throw refusal;
   }
 
   const text = Buffer.concat(chunks).toString('utf8');
-  // The chunk list is released before parsing. JSON.parse allocates a full object
-  // graph from `text`, so holding the raw bytes as well would put three copies of the
-  // payload in memory at the peak instead of two.
   chunks = null;
   if (text.trim() === '') {
     throw Object.assign(new Error('Request body is empty.'), { status: 400 });
@@ -1760,20 +1731,144 @@ async function readJsonBody(req) {
 }
 
 /**
+ * Splits a header value's parameter list into name/value pairs.
+ *
+ * Written rather than regexed because `;` and `=` are only separators outside a quoted
+ * string, and a header that exploits that is exactly the header this matters for. The
+ * scan therefore tracks quoting and backslash escaping, lowercases attribute names -
+ * which are case-insensitive - and leaves values as written, since a boundary is
+ * case-sensitive. Duplicate names are returned as separate entries rather than
+ * collapsed, so a caller can refuse an ambiguous header instead of silently picking one.
+ *
+ * @private
+ * @param {string} value - A complete header value, media type and parameters.
+ * @returns {Array<Array<string>>} One two-element `[name, value]` array per parameter,
+ * in the order the header wrote them.
+ * @example
+ * readHeaderParameters('multipart/form-data; name="x; boundary=evil"; boundary=real');
+ * // [['name', 'x; boundary=evil'], ['boundary', 'real']]
+ * @see Technical Specification 6.3.3.4
+ */
+function readHeaderParameters(value) {
+  const parameters = [];
+  let index = value.indexOf(';');
+  if (index === -1) {
+    return parameters;
+  }
+  index += 1;
+
+  while (index <= value.length) {
+    while (index < value.length && (value[index] === ' ' || value[index] === '\t')) {
+      index += 1;
+    }
+
+    // An attribute name runs to the `=` that introduces its value, or to the `;` that
+    // ends a valueless parameter.
+    const nameStart = index;
+    while (index < value.length && value[index] !== '=' && value[index] !== ';') {
+      index += 1;
+    }
+    const name = value.slice(nameStart, index).trim().toLowerCase();
+
+    let parameterValue = '';
+    if (value[index] === '=') {
+      index += 1;
+      while (index < value.length && (value[index] === ' ' || value[index] === '\t')) {
+        index += 1;
+      }
+
+      if (value[index] === '"') {
+        index += 1;
+        while (index < value.length && value[index] !== '"') {
+          // A backslash quotes the next character inside a quoted string, which is how a
+          // literal `"` reaches the value without ending it.
+          if (value[index] === '\\' && index + 1 < value.length) {
+            parameterValue += value[index + 1];
+            index += 2;
+            continue;
+          }
+          parameterValue += value[index];
+          index += 1;
+        }
+        if (value[index] === '"') {
+          index += 1;
+        }
+        // Anything between the closing quote and the next separator is not part of the
+        // value and is discarded rather than appended.
+        while (index < value.length && value[index] !== ';') {
+          index += 1;
+        }
+      } else {
+        const valueStart = index;
+        while (index < value.length && value[index] !== ';') {
+          index += 1;
+        }
+        parameterValue = value.slice(valueStart, index).trim();
+      }
+    }
+
+    if (name !== '') {
+      parameters.push([name, parameterValue]);
+    }
+    if (index >= value.length) {
+      break;
+    }
+    index += 1;
+  }
+
+  return parameters;
+}
+
+/**
  * Extracts the CSV text from a `multipart/form-data` body.
  *
  * Parts without a `filename` attribute are form fields rather than uploads and
- * are skipped. The first file part is required to be a CSV, identified by a
- * `.csv` filename or a `text/csv` part media type; anything else is a media-type
- * failure rather than a parse failure, so it is reported as 415.
+ * are skipped. Exactly one file part is accepted, and it is required to be a CSV,
+ * identified by a `.csv` filename or a `text/csv` part media type; anything else is a
+ * media-type failure rather than a parse failure, so it is reported as 415.
+ *
+ * **The framing is validated rather than searched, which is the substance of this
+ * function.** An earlier form located parts by scanning the whole body for the
+ * delimiter bytes wherever they appeared, accepted any `boundary=` value, treated a
+ * missing closing delimiter as "part runs to the end", and decoded content with UTF-8
+ * replacement. Each of those is a way for a well-formed-looking upload to be read as
+ * something other than what was sent, and the worst outcome is silent: a CSV whose own
+ * content happens to contain the boundary bytes was truncated at that point, so rows
+ * after it were dropped and the response reported a smaller `total` with no error at
+ * all. Four rules now make the framing unambiguous:
+ *
+ * 1. **The boundary is a validated token.** RFC 2046 fixes the alphabet and a length of
+ *    1 to 70 characters, and forbids a trailing space. A parameter outside that is a
+ *    malformed header, not a boundary to search for.
+ * 2. **A delimiter is only a delimiter at a line boundary.** It counts at offset 0 or
+ *    immediately after a CRLF, and must be followed by `--` (the close) or by optional
+ *    linear whitespace and a CRLF. Boundary bytes in the middle of a line - which is
+ *    where CSV content would carry them - are content.
+ * 3. **The closing delimiter is required.** Its absence means the upload was truncated
+ *    in transit, and a truncated upload is refused instead of being processed as though
+ *    it were whole.
+ * 4. **Every part must declare `Content-Disposition`.** RFC 7578 makes it mandatory in
+ *    `multipart/form-data`, and requiring it is what closes the remaining truncation
+ *    window: content that contains a complete `--boundary` line looks like a delimiter,
+ *    but the CSV rows after it are not part headers, so the upload is refused rather
+ *    than accepted as though it had ended there.
+ * 5. **Content is decoded strictly as UTF-8.** Invalid bytes are refused rather than
+ *    replaced with `U+FFFD`, because a replacement character inside an address is a
+ *    corrupted value that would then be parsed, validated, and geocoded as if it were
+ *    the caller's data.
  *
  * @param {Buffer} body - The complete raw request body.
  * @param {string} contentType - The request's `Content-Type` header value,
  * including the boundary parameter.
- * @returns {string} The decoded CSV text of the first file part.
+ * @returns {string} The decoded CSV text of the single file part.
  * @throws {Error} With `status` 415 when the media type is not
- * `multipart/form-data`, when the boundary parameter is missing, when the body
- * carries no file part, or when the file part is not a CSV.
+ * `multipart/form-data`, when the boundary parameter is missing, declared twice, or is
+ * not a legal boundary token, when the body carries no file part, or when the file part
+ * is not a CSV.
+ * @throws {Error} With `status` 400 when the body is not well-formed
+ * `multipart/form-data`: no opening delimiter, no closing delimiter, a part whose header
+ * block is unterminated, a part with no `Content-Disposition`, more than one file part,
+ * or file content that is not valid UTF-8.
  * @example
  * // curl -s -X POST http://localhost:8000/api/upload \
  * //   -F 'file=@geoaddress-50-csv.csv;type=text/csv'
@@ -1787,69 +1882,219 @@ function parseMultipartCsv(body, contentType) {
     throw Object.assign(new Error('Content-Type must be multipart/form-data.'), { status: 415 });
   }
 
-  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(header);
-  if (!boundaryMatch) {
-    throw Object.assign(new Error('multipart/form-data Content-Type is missing the boundary parameter.'), { status: 415 });
-  }
-  const boundary = (boundaryMatch[1] ?? boundaryMatch[2]).trim();
+  const rejectMediaType = (message) => Object.assign(new Error(message), { status: 415 });
+  const rejectFraming = (message) => Object.assign(new Error(message), { status: 400 });
 
-  // Parts are located by scanning the buffer for the delimiter rather than by
-  // decoding the whole body and splitting it. Splitting produced two extra full-size
-  // copies of the upload for no benefit - one latin1 string of the entire body, then
-  // an array of substrings covering all of it again - and only one part is ever
-  // wanted. Buffer.indexOf finds the delimiter without decoding anything, and only
-  // the located part's bytes are converted.
+  // The boundary is read as a header *parameter*, by scanning the parameter list with
+  // quoted-string awareness, rather than found as a substring.
   //
-  // Working on bytes is also what keeps the decoding correct. The delimiter and the
-  // part headers are ASCII, so they can be found byte-wise with no risk of cutting a
-  // multi-byte UTF-8 sequence, and the file content is decoded exactly once, as UTF-8,
-  // from a slice whose boundaries are known to fall between characters.
+  // Why not a regex. An unanchored `/boundary=([^;]+)/` also matches inside another
+  // parameter's quoted value, so `name="x; boundary=evil"; boundary=real` hands over
+  // `evil"` - the sender's own spelling loses to a value it embedded in a different
+  // parameter. Splitting on `;` first has the same flaw for the same reason: `;` is
+  // legal inside a quoted value, so it is not reliably a parameter separator. Tracking
+  // the quoting is the only way to know which `boundary=` is the real parameter.
+  const parameters = readHeaderParameters(header);
+  const boundaryValues = parameters.filter(([name]) => name === 'boundary').map(([, value]) => value);
+  if (boundaryValues.length === 0) {
+    throw rejectMediaType('multipart/form-data Content-Type is missing the boundary parameter.');
+  }
+  if (boundaryValues.length > 1) {
+    // Two boundary parameters leave which one delimits the body undecidable, and any
+    // choice made here could differ from the choice made by a component in front. There
+    // is no legitimate sender that does this.
+    throw rejectMediaType('multipart/form-data Content-Type declares more than one boundary parameter.');
+  }
+  const boundary = boundaryValues[0];
+
+  // RFC 2046 defines `boundary := 0*69<bchars> bcharsnospace`: 1 to 70 characters from
+  // a fixed alphabet, the last of which may not be a space. The value is validated
+  // rather than trimmed, because trimming would silently accept a boundary the sender
+  // did not write and then look for delimiter bytes that differ from the ones in the
+  // body. An empty value is the worst case of all - `--` alone matches the leading
+  // dashes of every delimiter line - so it is refused here rather than searched for.
+  // The offending value is not echoed: it is attacker-controlled header text.
+  if (!/^[0-9A-Za-z'()+_,\-./:=? ]{1,70}$/.test(boundary) || boundary.endsWith(' ')) {
+    throw rejectMediaType('multipart/form-data boundary parameter is not a legal boundary token.');
+  }
+
+  // Parts are located by scanning the buffer for the delimiter rather than by decoding
+  // the whole body and splitting it: only one part is ever wanted, and splitting would
+  // build two more full-size copies of the upload to find it. Working on bytes also
+  // keeps the decoding correct - the delimiter and part headers are ASCII, so they can
+  // be found byte-wise with no risk of cutting a multi-byte UTF-8 sequence, and the
+  // file content is decoded exactly once from a slice whose boundaries are known to
+  // fall between characters.
   const delimiter = Buffer.from(`--${boundary}`, 'latin1');
   const headerSeparator = Buffer.from('\r\n\r\n', 'latin1');
 
-  let searchFrom = 0;
-  while (searchFrom < body.length) {
-    const start = body.indexOf(delimiter, searchFrom);
-    if (start === -1) {
+  // Classifies a candidate `--boundary` occurrence, returning null when it is content
+  // rather than structure, and otherwise whether it closes the body and where its line
+  // ends.
+  //
+  // A delimiter is only structural where the grammar puts one: at the very start of the
+  // body, or immediately after a CRLF. Everything else - including the same bytes
+  // appearing mid-line inside a CSV cell, which is the case the old scan got wrong - is
+  // content. The suffix then says which kind of delimiter it is: `--` closes the body,
+  // and optional linear whitespace followed by CRLF opens the next part.
+  const classifyDelimiter = (at) => {
+    // Line-boundary rule. Offset 0 is a legal position for the opening `dash-boundary`;
+    // anywhere else the two bytes before it must be CRLF.
+    if (at !== 0 && !(at >= 2 && body[at - 2] === 0x0d && body[at - 1] === 0x0a)) {
+      return null;
+    }
+
+    let cursor = at + delimiter.length;
+    if (body[cursor] === 0x2d && body[cursor + 1] === 0x2d) {
+      // `--boundary--`: the close-delimiter. Transport padding and a final CRLF may
+      // follow, and an epilogue may follow that; none of it is inspected, because
+      // nothing after the close belongs to any part.
+      return { closing: true, lineEnd: cursor + 2 };
+    }
+
+    // Transport padding: linear whitespace is permitted between the delimiter and the
+    // CRLF that ends its line, and some clients emit it.
+    while (body[cursor] === 0x20 || body[cursor] === 0x09) {
+      cursor += 1;
+    }
+    if (!(body[cursor] === 0x0d && body[cursor + 1] === 0x0a)) {
+      // Bytes that are neither `--` nor a line ending mean this is a longer token that
+      // merely starts with the boundary, so it is not this boundary's delimiter.
+      return null;
+    }
+    return { closing: false, lineEnd: cursor + 2 };
+  };
+
+  // Finds the next structural delimiter at or after an offset, skipping occurrences
+  // that classifyDelimiter rejects as content.
+  const nextDelimiter = (from) => {
+    let searchFrom = from;
+    while (searchFrom <= body.length) {
+      const at = body.indexOf(delimiter, searchFrom);
+      if (at === -1) {
+        return null;
+      }
+      const classified = classifyDelimiter(at);
+      if (classified !== null) {
+        return { at, ...classified };
+      }
+      // Advance by one rather than by the delimiter length: overlapping occurrences are
+      // possible when a boundary is a repetition of a shorter string, and skipping the
+      // whole token could step over the real delimiter.
+      searchFrom = at + 1;
+    }
+    return null;
+  };
+
+  const opening = nextDelimiter(0);
+  if (opening === null) {
+    throw rejectFraming('multipart/form-data body has no delimiter line for its boundary.');
+  }
+  if (opening.closing) {
+    // `--boundary--` with nothing before it is a syntactically complete body carrying no
+    // parts at all, which is a media-type failure rather than a framing one.
+    throw rejectMediaType('multipart/form-data body contains no file part.');
+  }
+
+  let csvText = null;
+  let cursor = opening.lineEnd;
+  let sawClosingDelimiter = false;
+
+  while (cursor <= body.length) {
+    const next = nextDelimiter(cursor);
+    if (next === null) {
+      // No closing delimiter. The body ended mid-stream, so what arrived is a prefix of
+      // the upload rather than the upload. Accepting it would let a truncated transfer
+      // be reported as a complete, smaller result set.
       break;
     }
-    const partStart = start + delimiter.length;
-    const nextStart = body.indexOf(delimiter, partStart);
-    // A part runs to the next delimiter, or to the end of the body when the closing
-    // delimiter is absent or malformed.
-    const partEnd = nextStart === -1 ? body.length : nextStart;
-    searchFrom = nextStart === -1 ? body.length : nextStart;
 
-    const separator = body.indexOf(headerSeparator, partStart);
-    if (separator === -1 || separator >= partEnd) {
-      // No header block inside this part - the closing `--` delimiter looks like this.
-      continue;
+    // The part's bytes run from the end of the delimiter line that opened it to the
+    // CRLF that introduces the next delimiter. That CRLF belongs to the delimiter, not
+    // to the part, so keeping it would append a phantom empty row to the parsed CSV.
+    const partStart = cursor;
+    const partEnd = next.at >= 2 ? next.at - 2 : next.at;
+
+    // Where this part's headers end and its content begins. A part whose header block
+    // is empty is handled here rather than crashing on the search, and is then refused
+    // by the `Content-Disposition` requirement below; anything else must terminate its
+    // header block with CRLFCRLF inside its own extent, and a part that does not is
+    // malformed.
+    let headersEnd;
+    let contentStart;
+    if (body[partStart] === 0x0d && body[partStart + 1] === 0x0a) {
+      headersEnd = partStart;
+      contentStart = partStart + 2;
+    } else {
+      const separator = body.indexOf(headerSeparator, partStart);
+      if (separator === -1 || separator > partEnd) {
+        throw rejectFraming('multipart/form-data body contains a part whose header block is not terminated.');
+      }
+      headersEnd = separator;
+      contentStart = separator + headerSeparator.length;
     }
 
     // Part headers are ASCII by specification, and only they are decoded here; the
     // file content is left as bytes until its own encoding is applied below.
-    const partHeaders = body.toString('latin1', partStart, separator);
+    const partHeaders = body.toString('latin1', partStart, headersEnd);
+
+    // `Content-Disposition` is mandatory on every part of a `multipart/form-data` body,
+    // and requiring it is what closes the last silent-truncation window. A boundary
+    // that appears as a complete delimiter line inside the CSV itself is
+    // indistinguishable from a real delimiter - RFC 2046 makes choosing an absent
+    // boundary the sender's obligation - so the bytes after such a line would otherwise
+    // be read as another part and the CSV accepted as though it had ended there, with a
+    // smaller `total` and no error. Those bytes are CSV rows, not part headers, so they
+    // carry no `Content-Disposition`, and the upload is refused instead.
+    if (!/(^|\r\n)content-disposition\s*:/i.test(partHeaders)) {
+      throw rejectFraming('multipart/form-data body contains a part with no Content-Disposition header.');
+    }
+
     const filename = /filename\s*=\s*"([^"]*)"/i.exec(partHeaders)?.[1] ?? '';
-    if (filename === '') {
-      continue;
+
+    if (filename !== '') {
+      if (csvText !== null) {
+        // A second file part is ambiguous rather than harmless: the endpoint's contract
+        // is one CSV, so silently keeping the first would process one file and discard
+        // another the caller believed it had sent.
+        throw rejectFraming('multipart/form-data body contains more than one file part. Send exactly one CSV file part.');
+      }
+
+      const partType = (/content-type\s*:\s*([^\r\n]+)/i.exec(partHeaders)?.[1] ?? '').trim().toLowerCase();
+      if (!filename.toLowerCase().endsWith('.csv') && !partType.startsWith('text/csv')) {
+        throw rejectMediaType(`Uploaded file "${filename}" is not a CSV. Send a .csv file with Content-Type text/csv.`);
+      }
+
+      // Clamped rather than assumed ordered: a part with an empty body has its header
+      // terminator sitting past the point where the next delimiter's CRLF begins, so
+      // contentStart can legitimately exceed partEnd and the slice must be empty.
+      const content = body.subarray(contentStart, Math.max(contentStart, partEnd));
+      try {
+        // `fatal: true` is the whole reason for using TextDecoder over
+        // Buffer#toString('utf8'), which substitutes U+FFFD for an invalid sequence and
+        // reports nothing. A replacement character inside a street name is a corrupted
+        // address that would go on to be parsed, validated, and geocoded as though the
+        // caller had sent it, so the decode is required to succeed or fail outright.
+        csvText = new TextDecoder('utf-8', { fatal: true }).decode(content);
+      } catch {
+        throw rejectFraming('Uploaded file content is not valid UTF-8.');
+      }
     }
 
-    const partType = (/content-type\s*:\s*([^\r\n]+)/i.exec(partHeaders)?.[1] ?? '').trim().toLowerCase();
-    if (!filename.toLowerCase().endsWith('.csv') && !partType.startsWith('text/csv')) {
-      throw Object.assign(new Error(`Uploaded file "${filename}" is not a CSV. Send a .csv file with Content-Type text/csv.`), { status: 415 });
+    if (next.closing) {
+      sawClosingDelimiter = true;
+      break;
     }
-
-    const contentStart = separator + headerSeparator.length;
-    // The CRLF that terminates a part belongs to the delimiter, not to the file,
-    // so keeping it would append a phantom empty row to the parsed CSV.
-    const contentEnd =
-      partEnd >= contentStart + 2 && body[partEnd - 2] === 0x0d && body[partEnd - 1] === 0x0a
-        ? partEnd - 2
-        : partEnd;
-    return body.toString('utf8', contentStart, Math.max(contentStart, contentEnd));
+    cursor = next.lineEnd;
   }
 
-  throw Object.assign(new Error('multipart/form-data body contains no file part.'), { status: 415 });
+  if (!sawClosingDelimiter) {
+    throw rejectFraming('multipart/form-data body is missing its closing delimiter, so the upload is incomplete.');
+  }
+  if (csvText === null) {
+    throw rejectMediaType('multipart/form-data body contains no file part.');
+  }
+  return csvText;
 }
 
 
@@ -1867,16 +2112,19 @@ function parseMultipartCsv(body, contentType) {
  *
  * @param {http.IncomingMessage} req - The inbound request.
  * @param {http.ServerResponse} res - The response to write.
- * @param {?object} [operation] - Cancellation context from the router. When the
- * client disconnects mid-request no response is written, because the socket is gone.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context from the router. When
+ * the client disconnects mid-request no response is written, because the socket is gone.
  * @returns {Promise<void>} Resolves once the response has been written.
  * @example
- * // curl -s -X POST http://localhost:8000/api/address \
+ * // With GEOCODING_PROVIDER=census in the environment; the body is one line on the
+ * // wire and is wrapped here for width:
+ * // curl -s -i -X POST http://localhost:8000/api/address \
  * //   -H 'Content-Type: application/json' \
  * //   -d '{"address":"2763 Bell Rd ,Mansfield,OH, 44904-9759"}'
  * // HTTP/1.1 200 OK
+ * // Content-Type: application/json
+ * // Content-Length: 410
+ * //
  * // {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
  * //  "parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},
  * //  "normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},
@@ -1928,18 +2176,32 @@ async function handlePostAddress(req, res, operation) {
  *
  * @param {http.IncomingMessage} req - The inbound request.
  * @param {http.ServerResponse} res - The response to write.
- * @param {?object} [operation] - Cancellation context from the router. On deadline
- * expiry the addresses already processed are kept and each remaining one is reported
- * with a deadline error, so `total` still matches the request.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context from the router. On
+ * deadline expiry the addresses already processed are kept and each remaining one is
+ * reported with a deadline error, so `total` still matches the request.
  * @returns {Promise<void>} Resolves once the response has been written.
  * @example
- * // curl -s -X POST http://localhost:8000/api/addresses \
+ * // Two addresses, the second unparseable, so the per-item disposition and the
+ * // flattened `errors` array are both visible. With GEOCODING_PROVIDER=census; the
+ * // body is one line on the wire and is wrapped here for width:
+ * // curl -s -i -X POST http://localhost:8000/api/addresses \
  * //   -H 'Content-Type: application/json' \
- * //   -d '{"addresses":["2763 Bell Rd ,Mansfield,OH, 44904-9759","97 STATE ST ,MANSFIELD,OH, 44907"]}'
+ * //   -d '{"addresses":["2763 Bell Rd ,Mansfield,OH, 44904-9759","a,b"]}'
  * // HTTP/1.1 200 OK
- * // {"total":2,"succeeded":2,"failed":0,"results":[ ... ],"errors":[]}
+ * // Content-Type: application/json
+ * // Content-Length: 846
+ * //
+ * // {"total":2,"succeeded":1,"failed":1,"results":[
+ * //   {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
+ * //    "parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},
+ * //    "normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},
+ * //    "geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},
+ * //    "errors":[]},
+ * //   {"row_index":1,"raw_value":"a,b","parsed":null,"normalized":null,"geocode":null,
+ * //    "errors":[{"row_index":1,"raw_value":"a,b","error_type":"parse_error",
+ * //      "message":"Expected 4 comma-separated components, received 2.","stage":"parsing"}]}],
+ * //  "errors":[{"row_index":1,"raw_value":"a,b","error_type":"parse_error",
+ * //    "message":"Expected 4 comma-separated components, received 2.","stage":"parsing"}]}
  * @see Technical Specification 2.1 F-003, 6.3.2.5, 6.3.3.3
  */
 async function handlePostAddresses(req, res, operation) {
@@ -1957,17 +2219,14 @@ async function handlePostAddresses(req, res, operation) {
     return;
   }
 
-  // The size check comes before the element-type check, and the order is the point.
-  // Validating types first means scanning every element of an over-limit array to
-  // decide a request that is about to be refused anyway - work proportional to a
-  // count the caller controls and this service has already declared too large.
-  // Reading `length` is constant time, so the refusal now costs the same whether the
-  // array holds 1001 elements or 262000.
+  // The size check comes before the element-type check, and the order is the point:
+  // validating types first would scan every element of an array this service has
+  // already declared too large, while reading `length` is constant time.
   //
-  // The whole batch is rejected with 413 rather than truncated to the first 1000
-  // items. Silently dropping the tail would return a response indistinguishable
-  // from a complete one, so a caller would never learn that addresses 1001 and
-  // beyond were never processed.
+  // The whole batch is rejected with 413 rather than truncated to the first 1000 items.
+  // Silently dropping the tail would return a response indistinguishable from a
+  // complete one, so a caller would never learn that addresses 1001 and beyond were
+  // never processed.
   // Source: Technical Specification 6.3.2.5
   if (addresses.length > MAX_BATCH_ADDRESSES) {
     sendJson(res, 413, {
@@ -1976,14 +2235,12 @@ async function handlePostAddresses(req, res, operation) {
     return;
   }
 
-  // Types are checked only once the count is known to be within the limit, so this
-  // scan is bounded at 1000 elements.
-  //
-  // The offending position and its type are named rather than reported as a generic
-  // shape complaint. In a batch of up to a thousand values the caller otherwise has to
-  // bisect its own payload to find the one element at fault, and the received type is
-  // what usually explains it - a JSON `null` for a row that failed to render upstream,
-  // or an object where the address was left nested one level too deep.
+  // Types are checked only once the count is within the limit, so this scan is bounded
+  // at 1000 elements. The offending position and its type are named rather than
+  // reported as a generic shape complaint: in a batch of a thousand values the caller
+  // would otherwise have to bisect its own payload, and the received type usually
+  // explains it - a JSON `null` for a row that failed to render upstream, or an object
+  // where the address was left nested one level too deep.
   const invalidIndex = addresses.findIndex((value) => typeof value !== 'string');
   if (invalidIndex !== -1) {
     const value = addresses[invalidIndex];
@@ -1996,16 +2253,13 @@ async function handlePostAddresses(req, res, operation) {
 
   const results = [];
   for (let index = 0; index < addresses.length; index += 1) {
-    // Deliberately sequential rather than Promise.all: the providers are rate
-    // limited (Nominatim at one request per second), so a parallel fan-out over a
-    // large batch would be throttled or blocked upstream.
-    //
-    // Sequential processing is also why the deadline matters most here. A thousand
-    // addresses at one Nominatim request per second cannot finish inside 30 seconds,
-    // so a large batch will reach its deadline mid-run. That is handled rather than
-    // hidden: work already completed is kept, and every remaining address is recorded
-    // with the deadline error instead of being silently dropped from the response.
-    // A caller can therefore see exactly how far the batch got.
+    // Deliberately sequential rather than Promise.all: the providers are rate limited
+    // (Nominatim at one request per second), so a parallel fan-out over a large batch
+    // would be throttled or blocked upstream. That is also why the deadline matters
+    // most here - a thousand addresses cannot finish inside 30 seconds, so a large
+    // batch reaches its deadline mid-run. Completed work is kept and every remaining
+    // address is recorded with the deadline error rather than dropped, so a caller can
+    // see exactly how far the batch got.
     if (operation?.signal?.aborted === true) {
       if (operation.reason() === 'client_closed') {
         return;
@@ -2041,59 +2295,49 @@ async function handlePostAddresses(req, res, operation) {
  *
  * @param {http.IncomingMessage} req - The inbound request.
  * @param {http.ServerResponse} res - The response to write.
- * @param {?object} [operation] - Cancellation context from the router. Behaves as the
- * batch endpoint does on deadline expiry: completed rows are kept, remaining rows are
- * reported with a deadline error.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context from the router.
+ * Behaves as the batch endpoint does on deadline expiry: completed rows are kept,
+ * remaining rows are reported with a deadline error.
  * @returns {Promise<void>} Resolves once the response has been written.
  * @example
- * // curl -s -X POST http://localhost:8000/api/upload \
+ * // A one-row file keeps the response short enough to show whole. With
+ * // GEOCODING_PROVIDER=census; the body is one line on the wire, wrapped for width:
+ * // printf 'address\r\n"2763 Bell Rd ,Mansfield,OH, 44904-9759"\r\n' > one.csv
+ * // curl -s -i -X POST http://localhost:8000/api/upload -F 'file=@one.csv;type=text/csv'
+ * // HTTP/1.1 200 OK
+ * // Content-Type: application/json
+ * // Content-Length: 471
+ * //
+ * // {"total":1,"succeeded":1,"failed":0,"results":[
+ * //   {"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759",
+ * //    "parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},
+ * //    "normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},
+ * //    "geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},
+ * //    "errors":[]}],"errors":[]}
+ * @example
+ * // The bundled 50-record dataset. Only the headers are shown, because the body is
+ * // one AddressResult per row: `total` is 50, `succeeded` 49 and `failed` 1, and the
+ * // single entry in `errors` is row_index 28, "6072 Possum Run Rd ,Bellville,OH,
+ * // 44813-9196", which Census reports as geocoding_no_match. README.md, section
+ * // POST /api/upload, reproduces the whole body.
+ * // curl -s -i -X POST http://localhost:8000/api/upload \
  * //   -F 'file=@geoaddress-50-csv.csv;type=text/csv'
  * // HTTP/1.1 200 OK
- * // {"total":50,"succeeded":50,"failed":0,"results":[ ... ],"errors":[]}
+ * // Content-Type: application/json
  * @see Technical Specification 2.1 F-001, 6.3.2.5, 6.3.3.4
  */
 async function handlePostUpload(req, res, operation) {
   // An upload passes through four representations - raw chunks, one concatenated
-  // buffer, the decoded CSV text, and the tokenized rows - and a naive reading holds
-  // all four at once, so a 1 MiB upload peaks at several times that. Each one is
-  // therefore released the moment the next exists. The releases are what keep the
-  // per-connection worst case inside the figure MAX_CONNECTIONS was derived from.
+  // buffer, the decoded CSV text, the tokenized rows - and holding all four at once
+  // peaks at several times its own size, so each is released the moment the next
+  // exists. The receipt itself is bounded by the specified 30-second `requestTimeout`.
   let chunks = [];
-  let received = 0;
-  let refusal = null;
-  let discarded = 0;
   try {
     for await (const chunk of req) {
-      // Past the ceiling the upload is counted and dropped rather than retained, and
-      // the read continues to the end of the body so the 413 goes back over a
-      // connection that closes normally instead of being lost to a reset. The same
-      // reasoning as readJsonBody, which documents it in full.
-      if (refusal !== null) {
-        discarded += chunk.length;
-        if (discarded > MAX_REQUEST_BYTES) {
-          break;
-        }
-        continue;
-      }
-      received += chunk.length;
-      if (received > MAX_REQUEST_BYTES) {
-        refusal = Object.assign(new Error(`Request body exceeds the ${MAX_REQUEST_BYTES} byte limit.`), {
-          status: 413
-        });
-        chunks = null;
-        continue;
-      }
       chunks.push(chunk);
     }
   } catch (error) {
     sendJson(res, error.status ?? 400, { message: error.message });
-    return;
-  }
-
-  if (refusal !== null) {
-    sendJson(res, refusal.status, { message: refusal.message });
     return;
   }
 
@@ -2139,20 +2383,10 @@ async function handlePostUpload(req, res, operation) {
     return;
   }
 
-  // Data rows are addressed by offset into `rows` rather than copied out with
-  // slice(1). The copy would be a second array of every row reference held alongside
-  // the first for the whole request, and the offset costs nothing. The count needs no
-  // check here - parseCsv already refused anything above the limit, and it did so
-  // before the rows were built. Rejecting rather than truncating is the same decision
-  // as the batch limit: a silently shortened response is indistinguishable from a
-  // complete one.
   const dataRowCount = rows.length - 1;
 
   const results = [];
   for (let index = 0; index < dataRowCount; index += 1) {
-    // Same cancellation handling as the batch endpoint, and for the same reason: an
-    // uploaded file can hold up to 1000 rows, which is well past what one deadline
-    // can cover at provider speed.
     const rowValue = rows[index + 1][columnIndex] ?? '';
     if (operation?.signal?.aborted === true) {
       if (operation.reason() === 'client_closed') {
@@ -2208,53 +2442,42 @@ function handleGetHealth(req, res) {
 /**
  * Handles `GET /ready` - the readiness probe.
  *
- * Reports ready only when every dependency is satisfied, and "dependency" is meant
- * literally rather than as a synonym for "configuration". Three things are checked:
+ * Reports ready only when every dependency the service actually reads is satisfied.
+ * Three things are checked:
  *
  * 1. `GEOCODING_PROVIDER` is one of the five accepted values.
  * 2. The bundled dataset is readable, and reading it yields records.
- * 3. At least one provider in the resolved chain is **usable** - it has the
- *    credentials it needs *and* its endpoint host resolves inside that provider's own
- *    timeout budget.
+ * 3. At least one provider in the resolved chain has the credentials it needs.
  *
- * The third condition is the one that makes this a readiness probe rather than a
- * configuration check. An instance with a complete `.env` and no route to any provider
- * answers every request with `geocoding_error`; reporting it ready is how an
- * orchestrator comes to send live traffic to an instance that cannot serve it. The
- * probe resolves the endpoint host rather than issuing a geocoding request, so it
- * spends no metered quota and needs no invented address - see
- * {@link isProviderEndpointReachable} for what that does and does not prove.
+ * All three are checks this process can make without calling anything: probing a provider
+ * would spend metered quota on every readiness check and would need an address to send,
+ * which means inventing one. What that leaves unproven is stated rather than papered over -
+ * a credentialed provider may still be unreachable from this instance, which surfaces per
+ * address as `geocoding_error` on the first real request.
  *
- * The chain short-circuits at the first usable provider, so the common case costs one
- * name resolution. The worst case - the whole `fallback` chain unreachable - is
- * 10 + 10 + 5 seconds of provider budget, inside the 30-second request deadline.
- *
- * The reported `provider` is drawn from the frozen five-value vocabulary and never
- * from the environment verbatim: `null` means the variable is unset, and the fixed
- * marker `invalid` means it held something outside the vocabulary. Both cases are
- * distinguished because their remedies differ, but neither repeats the configured
- * text - this endpoint is readable by anyone who can reach the service, and the
- * commonest cause of an unrecognized value is a credential pasted into the wrong
- * variable. The `message` on a failure is assembled from provider names and fixed
- * reason codes for the same reason.
- *
- * A failing probe answers 500 rather than the conventional 503 because the
- * specification's status catalogue is frozen at 200, 400, 413, 415, and 500;
- * inventing a sixth code would break that contract.
+ * The reported `provider` comes from the frozen five-value vocabulary, never from the
+ * environment verbatim: `null` means unset, the fixed marker `invalid` means a value
+ * outside the vocabulary, and neither that nor a failure `message` repeats the configured
+ * text, because this endpoint is readable by anyone who can reach the service and the
+ * commonest cause of an unrecognized value is a credential pasted into the wrong variable.
+ * A failing probe answers 500 rather than the conventional 503 because the specification's
+ * status catalogue is frozen at 200, 400, 413, 415, and 500.
  *
  * @param {http.IncomingMessage} req - The inbound request.
  * @param {http.ServerResponse} res - The response to write.
- * @param {?object} [operation] - Cancellation context from the router. The probe now
- * does real I/O, so it is cancellable like every other handler: a client that gives up
- * gets no response written, and an expired deadline is reported as the same domain
- * outcome the processing endpoints report.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context from the router. The
+ * probe reads the dataset, so it is cancellable like every other handler that does I/O:
+ * a client that gives up gets no response written, and an expired deadline is reported
+ * as the same domain outcome the processing endpoints report.
  * @returns {Promise<void>} Resolves once the response has been written, or once the
  * request has been abandoned.
  * @example
+ * // With GEOCODING_PROVIDER=census:
  * // curl -s -i http://localhost:8000/ready
  * // HTTP/1.1 200 OK
+ * // Content-Type: application/json
+ * // Content-Length: 59
+ * //
  * // {"status":"ready","provider":"census","dataset_records":50}
  * @see Technical Specification 6.3.5.3, 6.3.4.3
  */
@@ -2268,10 +2491,9 @@ async function handleGetReady(req, res, operation) {
   const reported = configured === '' ? null : PROVIDER_VALUES.includes(configured) ? configured : 'invalid';
 
   // Every write goes through here so the two cancellation outcomes are handled once
-  // rather than at each of the five exits below. A client that has gone gets nothing -
-  // there is no socket to write to, and producing a body for it would be wasted work.
-  // An expired deadline gets the same 500-with-a-deadline-message that the processing
-  // endpoints report, because the client is still waiting and is owed an answer.
+  // rather than at each of the five exits below: a client that has gone gets nothing,
+  // while an expired deadline gets the same 500-with-a-deadline-message the processing
+  // endpoints report, because that client is still waiting and is owed an answer.
   const respond = (statusCode, payload) => {
     if (operation?.signal?.aborted === true) {
       if (operation.reason() === 'client_closed') {
@@ -2323,10 +2545,10 @@ async function handleGetReady(req, res, operation) {
     String(process.env.SMARTYSTREETS_AUTH_ID ?? '').trim() !== '' &&
     String(process.env.SMARTYSTREETS_AUTH_TOKEN ?? '').trim() !== '';
 
-  // Walked in order and stopped at the first usable link, so a healthy deployment pays
-  // for one name resolution rather than three. Credentials are checked before
-  // reachability because the credential check is free and a provider that cannot be
-  // called for want of a key does not need its host probed.
+  // Walked in the order the chain fixes and stopped at the first usable link, so the
+  // verdict names the provider a request would actually reach first. Census and
+  // Nominatim need no credential, so a chain beginning with either is usable as soon as
+  // it is selected.
   const blocked = [];
   let usable = null;
   for (const name of chain) {
@@ -2336,20 +2558,6 @@ async function handleGetReady(req, res, operation) {
     }
     if (name === 'smartystreets' && !hasSmartyStreetsCredentials) {
       blocked.push(`${name}: missing_credential`);
-      continue;
-    }
-
-    // Awaited inside the loop on purpose: the loop stops at the first reachable
-    // provider, so probing all three in parallel would spend resolutions on providers
-    // that will never be consulted, and would make the common case slower rather than
-    // faster by waiting for the slowest of three instead of the first of one.
-    const reachable = await isProviderEndpointReachable(name, operation?.signal);
-    if (operation?.signal?.aborted === true) {
-      respond(500, { status: 'not_ready', provider: reported, dataset_records: 0, message: 'Readiness check cancelled.' });
-      return;
-    }
-    if (!reachable) {
-      blocked.push(`${name}: endpoint_unreachable`);
       continue;
     }
     usable = name;
@@ -2414,14 +2622,11 @@ function parseAddress(rawValue) {
     throw Object.assign(new Error('Address value is empty.'), { errorType: 'parse_error' });
   }
 
-  // Separator positions are collected instead of calling value.split(','), because
-  // split allocates one substring per component and the component count is whatever
-  // the caller sent. A value of 200000 commas - well inside the request body ceiling -
-  // would build 200001 strings only to have the very next line reject them all for
-  // not numbering four. Recording positions costs one small array, and the loop stops
-  // as soon as there are more separators than a four-component value can have, so the
-  // rejection is decided after reading four commas rather than after reading all of
-  // them.
+  // Separator positions are collected instead of calling value.split(','), because split
+  // allocates one substring per component and the component count is whatever the caller
+  // sent: a value of 200000 commas would build 200001 strings only for the next line to
+  // reject them all for not numbering four. The loop stops as soon as there are more
+  // separators than four components allow.
   const separators = [];
   for (let index = 0; index < value.length; index += 1) {
     if (value[index] === ',') {
@@ -2477,8 +2682,17 @@ function parseAddress(rawValue) {
  * @returns {ValidationResult} `valid` plus the list of structured errors.
  * @throws {TypeError} When `parsed` is not an object.
  * @example
- * validateAddress({ street: '123 Main St', city: 'Mansfield', state: 'Ohio', zip: '4490' }, 0, '123 Main St ,Mansfield,Ohio, 4490');
- * // { valid: false, errors: [ { error_type: 'invalid_state', ... }, { error_type: 'invalid_zip', ... } ] }
+ * const raw = '123 Main St ,Mansfield,Ohio, 4490';
+ * validateAddress({ street: '123 Main St', city: 'Mansfield', state: 'Ohio', zip: '4490' }, 0, raw);
+ * // {
+ * //   valid: false,
+ * //   errors: [
+ * //     { row_index: 0, raw_value: raw, error_type: 'invalid_state',
+ * //       message: 'State "Ohio" must be a two-letter alphabetic code.', stage: 'validation' },
+ * //     { row_index: 0, raw_value: raw, error_type: 'invalid_zip',
+ * //       message: 'ZIP "4490" must match ^\\d{5}(-\\d{4})?$.', stage: 'validation' }
+ * //   ]
+ * // }
  * @see Technical Specification 2.1 F-005 Validation Rules
  */
 function validateAddress(parsed, rowIndex, rawValue) {
@@ -2607,11 +2821,9 @@ function normalizeAddress(parsed) {
  *
  * @param {NormalizedAddress} normalized - Output of {@link normalizeAddress}.
  * @param {string} [providerName] - Overrides `GEOCODING_PROVIDER` for this call.
- * @param {?object} [operation] - Cancellation context. Checked before each link of the
- * chain and threaded into every provider call, so an expired deadline stops the walk
- * instead of spending the remaining providers' requests.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context. Checked before each
+ * link of the chain and threaded into every provider call, so an expired deadline stops
+ * the walk instead of spending the remaining providers' requests.
  * @returns {Promise<GeocodeResult>} The first match found.
  * @throws {Error} With `errorType` `geocoding_no_match` when at least one provider
  * answered but none matched; with `errorType` `geocoding_error` when no provider
@@ -2667,8 +2879,6 @@ async function geocodeAddress(normalized, providerName, operation) {
 
     const settings = PROVIDER_SETTINGS[name];
     try {
-      // The arrow wrapper exists so withRetry can invoke the same call again
-      // without knowing which provider it is retrying or what arguments it takes.
       const result = await withRetry(
         () => adapters[name](query, settings.timeoutMs, operation?.signal),
         settings.retries,
@@ -2679,17 +2889,12 @@ async function geocodeAddress(normalized, providerName, operation) {
         return result;
       }
     } catch (error) {
-      // A cancellation is not a provider failure and must not be absorbed into the
-      // per-provider tally: doing so would move the chain on to the next provider
-      // and eventually report `Every provider failed`, describing a timeout as an
-      // outage.
-      //
-      // The signal is consulted rather than the error inspected, because an aborted
-      // `fetch` rejects with a bare `AbortError` that carries no indication of which
-      // signal fired - the per-attempt timeout and the operation deadline produce
-      // indistinguishable errors. The signal state is the only reliable witness, and
-      // checking it also converts the abort into the typed, reason-bearing error the
-      // handler needs.
+      // A cancellation is not a provider failure and must not join the per-provider
+      // tally, which would move the chain on and eventually report `Every provider
+      // failed`, describing a timeout as an outage. The signal is consulted rather than
+      // the error inspected, because an aborted `fetch` rejects with a bare `AbortError`
+      // that cannot say which signal fired; the signal state is the only witness, and
+      // checking it also produces the typed, reason-bearing error the handler needs.
       if (operation?.signal?.aborted === true) {
         throw createCancellationError(operation.reason());
       }
@@ -2730,17 +2935,26 @@ async function geocodeAddress(normalized, providerName, operation) {
  * @param {string} rawValue - One raw address value.
  * @param {number} rowIndex - Zero-based position of the address in the payload.
  * @param {string} [providerName] - Overrides `GEOCODING_PROVIDER` for this call.
- * @param {?object} [operation] - Cancellation context, passed through to the geocoding
- * stage. A cancellation becomes a `geocoding_error` in the returned result rather than
- * an exception, like every other stage failure.
- * @param {AbortSignal} operation.signal - Aborts on client disconnect or deadline.
- * @param {function(): ?string} operation.reason - Reports which source aborted.
+ * @param {?OperationContext} [operation] - Cancellation context, passed through to the
+ * geocoding stage. A cancellation becomes a `geocoding_error` in the returned result
+ * rather than an exception, like every other stage failure.
  * @returns {Promise<AddressResult>} The composed result, always with an `errors`
  * array.
  * @example
- * await processAddress('2763 Bell Rd ,Mansfield,OH, 44904-9759', 0);
- * // { row_index: 0, raw_value: '2763 Bell Rd ,Mansfield,OH, 44904-9759',
- * //   parsed: { ... }, normalized: { ... }, geocode: { ... }, errors: [] }
+ * // The provider is named explicitly here, so the call needs no environment: without
+ * // either, `GEOCODING_PROVIDER` is unset and the geocoding stage reports
+ * // `geocoding_error`.
+ * await processAddress('2763 Bell Rd ,Mansfield,OH, 44904-9759', 0, 'census');
+ * // {
+ * //   row_index: 0,
+ * //   raw_value: '2763 Bell Rd ,Mansfield,OH, 44904-9759',
+ * //   parsed: { street: '2763 Bell Rd', city: 'Mansfield', state: 'OH', zip: '44904-9759' },
+ * //   normalized: { street_norm: '2763 BELL RD', city_norm: 'MANSFIELD', state_norm: 'OH',
+ * //     zip5: '44904', zip4: '9759' },
+ * //   geocode: { latitude: 40.712957218126, longitude: -82.613242271636,
+ * //     provider: 'census', confidence: null, match_type: 'unknown' },
+ * //   errors: []
+ * // }
  * @see Technical Specification 6.3.3.2
  */
 async function processAddress(rawValue, rowIndex, providerName, operation) {
@@ -2780,14 +2994,13 @@ async function processAddress(rawValue, rowIndex, providerName, operation) {
   try {
     result.geocode = await geocodeAddress(normalized, providerName, operation);
   } catch (error) {
-    // Only a recognized geocoding outcome contributes its own message. The
-    // geocoding stage is the one stage that talks to code this service does not
-    // own, so an error arriving here may be an upstream artifact or a programming
-    // fault rather than one of this module's own explanations - and either would be
-    // published verbatim into a response body. An error carrying a known
-    // `errorType` was built by this module and its message is redacted by
-    // construction; anything else is replaced with a fixed string. The earlier
-    // stages need no such treatment: their messages are entirely locally generated.
+    // Only a recognized geocoding outcome contributes its own message. Geocoding is the
+    // one stage that talks to code this service does not own, so an error arriving here
+    // may be an upstream artifact or a programming fault rather than one of this
+    // module's own explanations - and either would be published verbatim into a response
+    // body. A known `errorType` means this module built it and its message is redacted
+    // by construction; anything else is replaced with a fixed string. The earlier stages
+    // need no such treatment, their messages being entirely locally generated.
     const isRecognized = error?.errorType === 'geocoding_no_match' || error?.errorType === 'geocoding_error';
     result.errors.push(
       createError(
@@ -2862,36 +3075,37 @@ async function readAddresses(csvPath, signal) {
 /**
  * Tokenizes CSV text into rows of fields, following RFC 4180.
  *
- * Quoted fields may contain commas, line terminators, and doubled quotes; both
- * CRLF and LF row terminators are accepted; rows consisting of a single *unquoted*
- * empty field are dropped so a trailing terminator does not produce a phantom
- * record, while a row holding an explicitly quoted empty field is kept because the
- * quotes make it a deliberate value rather than a line ending.
- * The returned fields have their enclosing quotes removed and their doubled quotes
- * collapsed, but are otherwise untouched - trimming is the parser's job downstream,
- * not the tokenizer's.
+ * Quoted fields may contain commas, line terminators, and doubled quotes; both CRLF and LF
+ * row terminators are accepted; a row of a single *unquoted* empty field is dropped so a
+ * trailing terminator produces no phantom record, while an explicitly quoted empty field
+ * is kept, its quotes making it a deliberate value. Returned fields have their enclosing
+ * quotes removed and doubled quotes collapsed but are otherwise untouched: trimming
+ * belongs to {@link parseAddress} downstream.
  *
- * Malformed quoting is rejected rather than absorbed. RFC 4180 permits a quote only
- * as the first character of a field or as part of a doubled pair inside one, so the
- * three ways that rule can be broken all raise instead of silently producing a
- * plausible-looking field: a quote opening part-way through an unquoted field,
- * content following the closing quote of a quoted field, and a quoted field the
- * document never closes. Each message names the offset at which the document stopped
- * being well formed, so the offending row can be found without bisecting the file.
+ * Malformed quoting is rejected rather than absorbed. RFC 4180 permits a quote only as the
+ * first character of a field or as part of a doubled pair inside one, so all three ways of
+ * breaking that rule raise instead of silently producing a plausible-looking field, and
+ * each message names the offset at which the document stopped being well formed.
  *
- * An optional row bound stops tokenizing rather than filtering afterwards. Passing
- * it is how an uploaded file's row limit is enforced before the rows exist: 1048576
- * bytes of `a\r\n` is roughly 350000 rows, and building all of them to discover the
- * 1001st is the cost the bound removes. The bundled dataset is read without a bound
- * because it is a fixed 50-record file shipped with the service, not caller input.
+ * The optional row bound stops tokenizing rather than filtering afterwards, which is how
+ * an upload's row limit is enforced before the rows exist: a document of `a\r\n` lines
+ * carries one row per three bytes, so building all of them to find the 1001st is the cost
+ * the bound removes. The bundled dataset is read unbounded, being a fixed 50-record file.
+ *
+ * The bound counts **physical** rows, including blank lines, and counts them before the
+ * phantom-record filter runs. A blank line is tokenizer work whether or not a row
+ * survives it, so exempting it would leave the limit bounding the output rather than
+ * the input - and a body well inside the byte ceiling can hold several hundred thousand
+ * blank lines. A file of 1000 data rows plus its normal trailing terminator is
+ * unaffected, because that terminator closes the last row rather than opening another.
  *
  * @param {string} text - The complete CSV document.
  * @param {?number} [maxDataRows] - Largest number of rows after the header to accept.
- * Omit for no bound.
+ * Blank lines count. Omit for no bound.
  * @returns {string[][]} One array of field values per row, header row included.
  * @throws {TypeError} When `text` is not a string.
  * @throws {Error} With `status` 413 when `maxDataRows` is given and the document
- * carries more data rows than that.
+ * carries more physical rows after the header than that, blank lines included.
  * @throws {Error} With `status` 400 when the document is not valid RFC 4180: a quote
  * inside an unquoted field, content after a closing quote, or an unterminated quoted
  * field. `handlePostUpload` forwards the status unchanged, so a malformed upload is
@@ -2901,6 +3115,8 @@ async function readAddresses(csvPath, signal) {
  * // [ ['address'], ['2763 Bell Rd ,Mansfield,OH, 44904-9759'] ]
  * parseCsv('address\r\na\r\nb\r\n', 1);
  * // throws: Uploaded CSV contains more than 1 data rows, which exceeds the limit of 1.
+ * parseCsv('address\r\na\r\n\r\n\r\n', 1);
+ * // throws: blank lines are physical rows and count against the bound.
  * parseCsv('address\r\n"2763 Bell Rd ,Mansfield,OH, 44904-9759\r\n');
  * // throws: Uploaded CSV ends inside a quoted field opened at offset 9.
  * @see Technical Specification 2.1 F-001, 6.3.2.5
@@ -2913,17 +3129,20 @@ function parseCsv(text, maxDataRows) {
   // The header occupies the first row, so the row ceiling is one above the data-row
   // bound. A null bound means no ceiling.
   const rowCeiling = typeof maxDataRows === 'number' ? maxDataRows + 1 : null;
+  // Every physical row the document contains, counted whether or not the row is
+  // retained. Kept separately from `rows.length` because the two differ precisely for
+  // blank lines, and it is the physical count the limit has to bound - see appendRow.
+  let physicalRows = 0;
   const rows = [];
   let fields = [];
   let field = '';
   let inQuotes = false;
   let index = 0;
-  // Whether the field being built was introduced by a quote, and whether that quote
-  // has since closed. Together they separate the three states a quote character can
-  // legally leave a field in from the three malformed ones, and they are also what
-  // distinguishes a deliberate empty value ("") from the empty field a trailing
-  // terminator produces - a distinction the row-dropping rule below needs and that
-  // field content alone cannot supply, since both are the empty string.
+  // Whether the field being built was introduced by a quote, and whether that quote has
+  // since closed. Together they separate legal quote placement from the three malformed
+  // cases, and they distinguish a deliberate empty value ("") from the empty field a
+  // trailing terminator produces, which field content alone cannot do since both are the
+  // empty string.
   let fieldWasQuoted = false;
   let quotedFieldClosed = false;
   let quoteOpenedAt = -1;
@@ -2934,8 +3153,6 @@ function parseCsv(text, maxDataRows) {
   const rejectMalformed = (message) =>
     Object.assign(new Error(message), { status: 400 });
 
-  // Called wherever a field is committed, so the per-field quote state cannot leak
-  // into the next field and misclassify it.
   const commitField = () => {
     fields.push(field);
     if (fieldWasQuoted) {
@@ -2947,25 +3164,30 @@ function parseCsv(text, maxDataRows) {
     quoteOpenedAt = -1;
   };
 
-  // Rows are appended through this rather than pushed directly, for two reasons that
-  // both come down to not building what will be thrown away. A row of one empty field
-  // is what a trailing terminator produces, and dropping it here means the parser
-  // never holds it - the previous form built every row and then filtered at the end,
-  // which allocated a second full array and, for a file of nothing but blank lines,
-  // allocated the first one too. And the ceiling is checked on append, so a document
-  // over the bound stops being tokenized at the row that crosses it instead of being
-  // completed and then measured.
+  // Rows are appended through this rather than pushed directly, so that nothing which
+  // will be thrown away is ever built: the empty row a trailing terminator produces is
+  // dropped before the parser holds it, and the ceiling is checked on append, so a
+  // document over the bound stops being tokenized at the row that crosses it instead of
+  // being completed and then measured.
   const appendRow = (row) => {
-    // A single empty field is what a trailing terminator produces - unless it was
-    // written as "", in which case the quotes make it a value the document meant to
-    // carry, and dropping it would lose a row the caller supplied.
-    if (row.length === 1 && row[0] === '' && !rowHasQuotedField) {
-      rowHasQuotedField = false;
-      return true;
-    }
-    rowHasQuotedField = false;
-    rows.push(row);
-    if (rowCeiling !== null && rows.length > rowCeiling) {
+    // The ceiling counts every physical row the document contains, and it is counted
+    // and checked BEFORE the blank-row elision below. The ordering is the whole point.
+    //
+    // Counting `rows.length` instead - the retained rows - meant a blank physical line
+    // cost nothing against the limit, because it was elided before it was ever counted.
+    // A one-line CSV cell is around three bytes, so a body inside the 1048576-byte
+    // ceiling could carry several hundred thousand blank lines and still report as
+    // being within a 1000-row limit. Each of those lines is real tokenizer work, which
+    // is exactly the work the limit exists to bound, so the limit was not bounding it.
+    //
+    // The specification caps the upload at 1000 rows and says nothing that would exempt
+    // an empty one, so a blank line counts as a row here. A file of 1000 data rows plus
+    // its normal trailing terminator is unaffected: the terminator closes the last row
+    // rather than opening another, so such a file appends exactly a header plus 1000
+    // rows.
+    // Source: Technical Specification 6.3.2.5
+    physicalRows += 1;
+    if (rowCeiling !== null && physicalRows > rowCeiling) {
       throw Object.assign(
         new Error(
           `Uploaded CSV contains more than ${maxDataRows} data rows, which exceeds the limit of ${maxDataRows}.`
@@ -2973,6 +3195,17 @@ function parseCsv(text, maxDataRows) {
         { status: 413 }
       );
     }
+
+    // A single empty field is what a trailing terminator produces - unless it was
+    // written as "", in which case the quotes make it a value the document meant to
+    // carry, and dropping it would lose a row the caller supplied. Elision only decides
+    // whether the row is *kept*; it no longer decides whether the row was *counted*.
+    if (row.length === 1 && row[0] === '' && !rowHasQuotedField) {
+      rowHasQuotedField = false;
+      return true;
+    }
+    rowHasQuotedField = false;
+    rows.push(row);
     return true;
   };
 
@@ -3040,10 +3273,12 @@ function parseCsv(text, maxDataRows) {
     }
 
     if (character === '\r' || character === '\n') {
-      // The dataset is CRLF-terminated throughout, and the terminator has to be
-      // consumed here rather than left on the field: a trailing \r would ride along
-      // into the ZIP component and fail the ZIP pattern for every record, and it
-      // would be invisible in any printed output.
+      // The dataset is CRLF-terminated throughout, so a terminator is consumed here as a
+      // row delimiter rather than being committed as field content: handling only \n
+      // would leave the \r inside the last field of every row, an invisible control
+      // character travelling with the address value. The lookahead makes \r\n ONE
+      // boundary, so a CRLF document does not build an empty row between every record
+      // for the filter in appendRow to discard again.
       // Source: geoaddress-50-csv.csv:L1-L51
       if (character === '\r' && text[index + 1] === '\n') {
         index += 1;
@@ -3067,10 +3302,12 @@ function parseCsv(text, maxDataRows) {
     index += 1;
   }
 
-  // A quoted field the document never closes is the most damaging of the three,
-  // because the row terminator is swallowed as field content: the trailing CRLF rides
-  // into the ZIP component and fails ^\d{5}(-\d{4})?$ for that record, which is the
-  // exact corruption the terminator handling above exists to prevent.
+  // A quoted field the document never closes is the most damaging of the three, which is
+  // why it is rejected here rather than absorbed: inside an open quote a row terminator
+  // is field content, so the rest of the document collapses into that one field. Absorbed
+  // silently it would reach parseAddress as a single value carrying far more than four
+  // components, losing every remaining record in one parse_error. The offset reported is
+  // where the quote opened, which is where the document stopped being well formed.
   if (inQuotes) {
     throw rejectMalformed(`Uploaded CSV ends inside a quoted field opened at offset ${quoteOpenedAt}.`);
   }
@@ -3083,7 +3320,8 @@ function parseCsv(text, maxDataRows) {
     appendRow(fields);
   }
 
-  // No filtering pass here: appendRow already refused the blank rows on the way in.
+  // No filtering pass here: appendRow already dropped the blank rows on the way in,
+  // having first counted them against the bound.
   return rows;
 }
 
@@ -3096,21 +3334,18 @@ function parseCsv(text, maxDataRows) {
 /**
  * Resolves `GEOCODING_PROVIDER` to the ordered list of providers to attempt.
  *
- * Accepted values are `census`, `nominatim`, `google`, `smartystreets`, and
- * `fallback`. The four provider names resolve to a single-element list; `fallback`
- * resolves to the chain Census, then Nominatim, then Google. Comparison is exact -
- * an unrecognized value is rejected rather than coerced, so a typo in configuration
- * surfaces as an error instead of silently selecting a provider nobody chose. The
- * rejected value itself is not repeated in the error: the message names the
- * accepted values, which is what an operator needs, without echoing text that may
- * be a credential pasted into the wrong variable.
+ * Accepted values are `census`, `nominatim`, `google`, `smartystreets`, and `fallback`.
+ * The four provider names resolve to a single-element list; `fallback` resolves to the
+ * chain Census, then Nominatim, then Google. Comparison is exact, so a typo surfaces as
+ * an error instead of silently selecting a provider nobody chose, and the rejected value
+ * is not repeated in the message - which names the accepted values instead - because it
+ * may be a credential pasted into the wrong variable.
  *
- * `GEOCODING_PROVIDER` is required and has no default. An unset or blank variable
- * is a configuration error, not an implicit `fallback`: the specification
- * enumerates the five accepted values but names no default, and auto-populating one
- * would decide on the operator's behalf which upstream services a deployment
- * contacts and which quotas it spends. Set the variable explicitly - `fallback` is
- * available when the chain is what you want.
+ * `GEOCODING_PROVIDER` is required and has no default. An unset or blank variable is a
+ * configuration error rather than an implicit `fallback`: the specification enumerates
+ * five values but names no default, and auto-populating one would decide on the
+ * operator's behalf which upstream services a deployment contacts and whose quota it
+ * spends. `fallback` is available when the chain is what you want.
  *
  * @param {string} [providerName] - Overrides the environment variable.
  * @returns {string[]} Provider names in the order they should be attempted.
@@ -3137,12 +3372,14 @@ function selectProvider(providerName) {
   }
 
   if (configured === 'fallback') {
-    // Census first, then Nominatim, then Google. The order is the specification's
-    // and it is not arbitrary: the government and open-source endpoints cost
-    // nothing and impose no quota, so exhausting them before spending a metered
-    // commercial request keeps the bill and the quota risk at zero for every
-    // address they can resolve.
-    // Source: Technical Specification 6.3.4.2
+    // Census first, then Nominatim, then Google. The order is the specification's and it
+    // is not arbitrary: neither of the first two charges per request, so trying them
+    // before spending a metered commercial request keeps the bill at zero for every
+    // address they can resolve. Free is not the same as unrestricted - Nominatim's usage
+    // policy caps a client at one request per second and reserves the public instance for
+    // applications whose primary function is not geocoding, which is why reaching that
+    // link at all is an operator decision documented on geocodeWithNominatim.
+    // Source: Technical Specification 6.3.4.2; OSMF Nominatim Usage Policy
     return [...PROVIDER_FALLBACK_CHAIN];
   }
 
@@ -3150,13 +3387,11 @@ function selectProvider(providerName) {
     return [configured];
   }
 
-  // The rejected value is not echoed back. It reaches a caller through the
-  // `/api/*` response bodies and through `/ready`, both of which are readable by
-  // anyone who can reach the service, and the commonest way this branch is hit is
-  // a value pasted into the wrong variable - an API key, an auth token, an
-  // internal host name. Naming the accepted values tells an operator everything
-  // needed to fix the setting; repeating the rejected text adds nothing except a
-  // disclosure risk. The exact value is available to whoever set it.
+  // The rejected value is not echoed back. It would reach a caller through the `/api/*`
+  // bodies and `/ready`, both readable by anyone who can reach the service, and the
+  // commonest way this branch is hit is a value pasted into the wrong variable - an API
+  // key, an auth token, an internal host name. Naming the accepted values tells an
+  // operator everything needed to fix the setting; the rejected text adds only risk.
   throw Object.assign(
     new Error(`GEOCODING_PROVIDER is not one of ${PROVIDER_VALUES.join(', ')}. Set it to one of those values.`),
     { errorType: 'geocoding_error', retryable: false }
@@ -3171,9 +3406,9 @@ function selectProvider(providerName) {
  * Returns `confidence` as `null` and `match_type` as `unknown`, always. That is a
  * statement about the interface rather than about the address: the
  * `locations/onelineaddress` endpoint publishes no match-quality field, so there is
- * nothing to derive either value from. Its coordinates are interpolated along a
- * TIGER/Line address range, which is why a match carries `fromAddress` and
- * `toAddress` components spanning many house numbers.
+ * nothing to derive either from. Its coordinates are interpolated along a TIGER/Line
+ * address range, which is why a match carries `fromAddress` and `toAddress` components
+ * spanning many house numbers.
  *
  * @param {string} query - One-line address query.
  * @param {number} timeoutMs - Per-attempt timeout in milliseconds; 10000 for this
@@ -3186,8 +3421,10 @@ function selectProvider(providerName) {
  * provider answers with a non-2xx status, or the payload does not carry the
  * documented `result.addressMatches` shape with finite coordinates.
  * @example
+ * // No credential and no configuration are needed for this provider.
  * await geocodeWithCensus('2763 BELL RD, MANSFIELD, OH 44904', 10000);
- * // { latitude: 40.712957218126, longitude: -82.613242271636, provider: 'census', confidence: null, match_type: 'unknown' }
+ * // { latitude: 40.712957218126, longitude: -82.613242271636, provider: 'census',
+ * //   confidence: null, match_type: 'unknown' }
  * @see Technical Specification 6.3.4.1
  */
 async function geocodeWithCensus(query, timeoutMs, signal) {
@@ -3227,25 +3464,27 @@ async function geocodeWithCensus(query, timeoutMs, signal) {
   // Census names its axes x and y rather than longitude and latitude: x is
   // longitude, y is latitude. Transposing them would place every Ohio address in
   // Antarctica, so the assignment is spelled out rather than inferred from order.
-  const latitude = toFiniteCoordinate(coordinates.y);
-  const longitude = toFiniteCoordinate(coordinates.x);
+  const latitude = toFiniteCoordinate(coordinates.y, AXIS_LATITUDE);
+  const longitude = toFiniteCoordinate(coordinates.x, AXIS_LONGITUDE);
   if (latitude === null || longitude === null) {
-    throw createProviderError('census', 'malformed_payload', 'census returned coordinates that are not finite numbers.');
+    throw createProviderError(
+      'census',
+      'malformed_payload',
+      'census returned coordinates that are not finite numbers within the valid latitude and longitude range.'
+    );
   }
 
   return {
     latitude,
     longitude,
     provider: 'census',
-    // Reported as absent, not derived. The `locations/onelineaddress` interface
-    // publishes no quality field whatsoever - a match carries `tigerLine`,
-    // `coordinates`, `addressComponents`, and `matchedAddress`, and nothing that
-    // rates the match. Counting candidates is not a substitute: a sole candidate
-    // means the geocoder found one interpretation, not that the coordinate is on
-    // the building. The very response this documentation was verified against
-    // spans house numbers 2763 to 2939 on one TIGER line, so its coordinate is
-    // interpolated along an address range by construction. `1 / candidateCount`
-    // would have dressed that up as certainty.
+    // Reported as absent, not derived. The `locations/onelineaddress` interface publishes
+    // no quality field at all - a match carries `tigerLine`, `coordinates`,
+    // `addressComponents` and `matchedAddress`, none of which rates it. Counting
+    // candidates is no substitute: the response this documentation was verified against
+    // returns one candidate spanning house numbers 2763 to 2939 on a single TIGER line,
+    // so its coordinate is interpolated along an address range by construction, and
+    // `1 / candidateCount` would have dressed that up as certainty.
     confidence: null,
     match_type: MATCH_TYPE_UNKNOWN
   };
@@ -3254,38 +3493,31 @@ async function geocodeWithCensus(query, timeoutMs, signal) {
 /**
  * Geocodes a query with Nominatim (OpenStreetMap).
  *
- * Requires no API key. The endpoint is the public OpenStreetMap instance and is a
- * module constant, not a configuration key: the specification's provider
- * configuration names four environment variables and no endpoint override, and its
- * description of this provider - free, `User-Agent`-identified, one request per
- * second - is a description of that public instance.
+ * Requires no API key, which is why this provider has to be read about before it is
+ * selected rather than after.
  *
- * Sends the identifying `User-Agent` the OpenStreetMap Foundation's Nominatim Usage
- * Policy requires. Spacing is held at one request per second, which is a floor this
- * process enforces rather than a guarantee for the deployment: the policy applies to
- * the summed traffic of the whole application, so several instances each honoring
- * one request per second still exceed it collectively.
+ * **The compiled-in endpoint is not a deployable target for this service.** The
+ * OpenStreetMap Foundation's Nominatim Usage Policy requires applications whose primary
+ * function is related to geocoding to run their own service, and that is exactly what this
+ * service is, so the public instance `NOMINATIM_ENDPOINT` names is for local trial only. A
+ * deployment either points that hostname at an instance it runs or selects `census`,
+ * `google`, or `smartystreets`. The endpoint is a module constant because the
+ * specification names four environment variables and no endpoint override, which makes
+ * substitution a deployment-level act rather than a setting this service reads.
  *
- * Three obligations fall on the operator rather than on this code, and are recorded
- * here so they are not mistaken for handled:
+ * **And substituting an instance is not only a DNS change.** The call is HTTPS to a fixed
+ * hostname, so TLS still demands a certificate valid for `nominatim.openstreetmap.org`: an
+ * instance presenting its own fails the handshake, reported here as `transport_failure` and
+ * indistinguishable from an unreachable host. A workable substitution terminates TLS where
+ * a certificate this process trusts for that name is held. This service neither disables
+ * verification nor reads a CA setting.
  *
- * - **Attribution.** OpenStreetMap data is served under the ODbL and the policy
- *   requires attribution to be clearly displayed. This adapter cannot discharge
- *   that - `GeocodeResult` has five specification-fixed keys and no room for a
- *   licence field - so any surface presenting these coordinates to end users must
- *   carry the attribution itself.
- * - **Caching.** The policy requires that results be cached on the requesting side
- *   and warns that repeated identical queries may be treated as faulty. This service
- *   has no cache: every request re-runs the pipeline, so two identical requests
- *   produce two upstream calls. A deployment that expects repeated queries should
- *   put a cache in front of the service.
- * - **Running a private instance.** The policy states that an application whose
- *   primary function is related to geocoding must run its own service. A deployment
- *   that uses this provider at volume therefore has to stand up its own Nominatim
- *   instance and route to it at the network layer - through a private DNS entry for
- *   `nominatim.openstreetmap.org`, an egress proxy, or a service mesh - because this
- *   service reads no endpoint override and will not invent one. Selecting `census`,
- *   `google`, or `smartystreets` is the alternative.
+ * Attribution and caching stay the operator's: `GeocodeResult` has five
+ * specification-fixed keys and no room for the ODbL licence field, and this service has no
+ * cache. What the adapter does do is send the identifying `User-Agent` and space the
+ * requests it issues at no less than one per second - a per-process floor rather than
+ * deployment compliance, the limit being on summed traffic. README.md, section Running the
+ * nominatim provider, carries the full policy summary and the routing options.
  *
  * @param {string} query - One-line address query.
  * @param {number} timeoutMs - Per-attempt timeout in milliseconds; 10000 for this
@@ -3293,23 +3525,33 @@ async function geocodeWithCensus(query, timeoutMs, signal) {
  * @param {?AbortSignal} [signal] - Operation signal, combined with this provider's
  * own per-attempt timeout so whichever limit expires first releases the connection.
  * @returns {Promise<?GeocodeResult>} The best match, or `null` when the provider
- * answered with no candidates.
- * @throws {Error} With `errorType` `geocoding_error` when the request times out or
- * the provider answers with a non-2xx status.
+ * answered with an empty candidate array.
+ * @throws {Error} With `errorType` `geocoding_error` when the request times out, the
+ * connection fails, the provider answers with a non-2xx status or a non-JSON content
+ * type, or its payload is malformed - not an array, a candidate that is not an object, or
+ * coordinates that are not finite numbers. A cancellation error when the client
+ * disconnected or the request deadline expired, including while waiting for a turn in the
+ * rate-limit queue.
  * @example
- * await geocodeWithNominatim('2763 BELL RD, MANSFIELD, OH 44904', 10000);
- * // { latitude: 40.71, longitude: -82.61, provider: 'nominatim', confidence: null, match_type: 'unknown' }
- * @see Technical Specification 6.3.2.3, 6.3.4.1
+ * // Against an instance you run, reached as described above. The coordinates are
+ * // whatever that instance answers with, so they are not reproduced here; the other
+ * // three keys are fixed by this adapter.
+ * const result = await geocodeWithNominatim('2763 BELL RD, MANSFIELD, OH 44904', 10000);
+ * // result.provider   === 'nominatim'
+ * // result.confidence === null      // no quality signal is derivable, see below
+ * // result.match_type === 'unknown'
+ * // result.latitude and result.longitude are finite numbers
+ * @see Technical Specification 6.3.2.3, 6.3.4.1; OSMF Nominatim Usage Policy
  */
 async function geocodeWithNominatim(query, timeoutMs, signal) {
   const url = new URL(NOMINATIM_ENDPOINT);
 
-  // Spacing is enforced here rather than left to the caller because the policy is
-  // the provider's, not the caller's: a batch of 50 addresses would otherwise issue
-  // 50 requests in well under a second and risk the client being blocked. Waiting for
-  // a turn can itself fail - a client that disconnects, or a deadline that expires,
-  // ends the wait - and that failure is a cancellation rather than a provider fault,
-  // so it is classified as terminal instead of being retried.
+  // Spacing is enforced here rather than left to the caller because the obligation is
+  // the provider's, not the caller's: a batch of 50 addresses would otherwise issue 50
+  // requests in well under a second and risk being blocked. Waiting for a turn can
+  // itself fail - a disconnected client or an expired deadline ends the wait - and that
+  // is a cancellation rather than a provider fault, so it is classified as terminal
+  // instead of retried.
   // Source: Technical Specification 6.3.4.1; OSMF Nominatim Usage Policy
   try {
     await acquireNominatimSlot(signal);
@@ -3328,10 +3570,9 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
 
   const candidates = await readProviderJson(response, 'nominatim', signal);
 
-  // The search endpoint answers with a JSON array. Anything else is a malformed
-  // payload rather than a no-match - previously a non-array body returned `null`,
-  // which reported "no such address" on the strength of a response the adapter had
-  // not understood.
+  // The search endpoint answers with a JSON array. Anything else is a malformed payload
+  // rather than a no-match: returning `null` for it would report "no such address" on the
+  // strength of a response this adapter had not understood.
   if (!Array.isArray(candidates)) {
     throw createProviderError('nominatim', 'malformed_payload', 'nominatim answered with a body that is not an array.');
   }
@@ -3345,50 +3586,34 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
   }
 
   // Nominatim sends coordinates as decimal strings, not numbers.
-  const latitude = toFiniteCoordinate(best.lat);
-  const longitude = toFiniteCoordinate(best.lon);
+  const latitude = toFiniteCoordinate(best.lat, AXIS_LATITUDE);
+  const longitude = toFiniteCoordinate(best.lon, AXIS_LONGITUDE);
   if (latitude === null || longitude === null) {
     throw createProviderError(
       'nominatim',
       'malformed_payload',
-      'nominatim returned coordinates that are not finite numbers.'
+      'nominatim returned coordinates that are not finite numbers within the valid latitude and longitude range.'
     );
   }
 
-  // Attribution, and why it is not in the object below.
-  //
-  // Nominatim returns a `licence` field naming the ODbL terms the data is served
-  // under, and the usage policy requires that attribution be clearly displayed. That
-  // obligation is real and it is the operator's. It is not discharged here, for a
-  // reason worth stating rather than leaving as an omission: `GeocodeResult` has five
-  // keys fixed by the specification, and adding a sixth - or inventing a response
-  // header - would change a frozen contract on this adapter's authority alone.
-  // Silently dropping the requirement would be worse than saying so.
-  //
-  // So the requirement is recorded instead: a deployment that serves Nominatim-
-  // derived coordinates to end users must display OpenStreetMap attribution in the
-  // surface that presents them. The README states this in the provider matrix and
-  // again under Limitations. Emitting the value through the API needs a contract
-  // decision, which belongs to whoever owns the specification.
+  // Why the `licence` field Nominatim returns is not carried into the object below:
+  // `GeocodeResult` has five keys fixed by the specification, and adding a sixth - or
+  // inventing a response header - would change a frozen contract on this adapter's
+  // authority alone. The ODbL attribution the policy requires is therefore the operator's
+  // to display in whatever surface presents these coordinates; emitting it through the
+  // API needs a contract decision, which belongs to whoever owns the specification.
   return {
     latitude,
     longitude,
     provider: 'nominatim',
-    // Reported as absent for the same reason as Census, though the temptation here
-    // is stronger because Nominatim does return numbers that look like quality
-    // scores. They are not.
-    //
-    // `importance` ranks how prominent a place is - a capital city outranks a
-    // hamlet - and is a property of the place, computed independently of the query.
-    // A perfectly matched rural address scores low on it; a vaguely matched famous
-    // landmark scores high. Using it as `confidence` inverts the meaning for exactly
-    // the addresses this service handles.
-    //
-    // `place_rank` describes the granularity of the returned feature, house-number
-    // through country. A house-level result is more granular than a city-level one,
-    // but granularity is not correctness: `place_rank` 30 says "this is a building",
-    // not "this is the building you asked for". Reading it as exactness turns any
-    // confidently wrong house match into `exact`.
+    // Reported as absent for the same reason as Census, though the temptation is stronger
+    // here because Nominatim returns numbers that look like quality scores and are not.
+    // `importance` ranks a place's prominence independently of the query, so a perfectly
+    // matched rural address scores low while a vaguely matched landmark scores high -
+    // using it as `confidence` inverts the meaning for exactly the addresses this service
+    // handles. `place_rank` describes the granularity of the returned feature: rank 30
+    // says "this is a building", not "this is the building you asked for", so reading it
+    // as exactness would grade any confidently wrong house match `exact`.
     confidence: null,
     match_type: MATCH_TYPE_UNKNOWN
   };
@@ -3397,24 +3622,20 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
 /**
  * Geocodes a query with the Google Maps Geocoding API.
  *
- * Requires `GOOGLE_MAPS_API_KEY`. Obtain a key in the Google Cloud console, enable
- * the Geocoding API for the project, and set the variable in `.env`; requests are
- * metered against the project's quota, which is why this provider sits last in the
- * fallback chain.
+ * Requires `GOOGLE_MAPS_API_KEY`. Obtain a key in the Google Cloud console, enable the
+ * Geocoding API for the project, and put the key in the environment this process reads:
+ * this service reads `process.env` only and parses no `.env` file, so export it, have
+ * your platform inject it, or start Node with `--env-file`. Requests are metered against
+ * the project's quota, which is why this provider sits last in the fallback chain.
  *
  * This is the one provider whose `confidence` rests on published quality signals:
- * `location_type` states how Google obtained the coordinate and `partial_match`
- * states that it did not match the request exactly. The numeric scale applied to
- * them is nonetheless this service's own heuristic rather than a Google score, and
- * is not comparable with any other provider's `confidence`. Where `location_type`
- * is absent or unrecognized, both keys are reported as absent rather than graded
- * down.
- *
- * Only `UNKNOWN_ERROR` is retried, because it is the only status Google documents as
- * possibly succeeding on a second attempt. `OVER_QUERY_LIMIT`, `OVER_DAILY_LIMIT`,
- * `REQUEST_DENIED`, and `INVALID_REQUEST` fail immediately - retrying exhausted
- * quota or a rejected key spends the budget to reach the same answer, and reports
- * the failure as transient when it is not.
+ * `location_type` states how Google obtained the coordinate and `partial_match` that it did
+ * not match the request exactly. The numeric scale applied to them is this service's own
+ * heuristic rather than a Google score, and where `location_type` is absent or unrecognized
+ * both keys are reported as absent rather than graded down. Only `UNKNOWN_ERROR` is
+ * retried, being the only status Google documents as possibly succeeding next time;
+ * exhausted quota and a rejected key fail immediately, since retrying them spends the
+ * budget to reach the same answer while reporting it as transient.
  *
  * @param {string} query - One-line address query.
  * @param {number} timeoutMs - Per-attempt timeout in milliseconds; 5000 for this
@@ -3429,8 +3650,14 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
  * `OK` or `ZERO_RESULTS`, or the result lacks finite `geometry.location`
  * coordinates.
  * @example
- * await geocodeWithGoogle('2763 BELL RD, MANSFIELD, OH 44904', 5000);
- * // { latitude: 40.7129572, longitude: -82.6132422, provider: 'google', confidence: 1, match_type: 'exact' }
+ * // With GOOGLE_MAPS_API_KEY set in the process environment. The coordinates and the
+ * // grade depend on the answer for the address, so they are not reproduced here:
+ * // `confidence` and `match_type` follow `location_type` and `partial_match` through the
+ * // mapping documented above, and a ROOFTOP result that is not partial is the only one
+ * // graded `exact`.
+ * const result = await geocodeWithGoogle('2763 BELL RD, MANSFIELD, OH 44904', 5000);
+ * // result.provider === 'google'
+ * // result.latitude and result.longitude are finite numbers
  * @see Technical Specification 6.3.4.1, 6.3.4.3
  */
 async function geocodeWithGoogle(query, timeoutMs, signal) {
@@ -3472,36 +3699,36 @@ async function geocodeWithGoogle(query, timeoutMs, signal) {
   const [best] = payload.results;
   const location = best === null || typeof best !== 'object' ? null : best.geometry?.location;
   if (location === null || location === undefined || typeof location !== 'object') {
-    // Previously `best.geometry.location.lat` was dereferenced directly, so a result
-    // missing any link in that chain raised a TypeError from inside the adapter
-    // instead of a classified provider error.
+    // Each link of `best.geometry.location` is checked rather than dereferenced, so a
+    // result missing any of them produces a classified provider error instead of a
+    // TypeError thrown from inside the adapter.
     throw createProviderError('google', 'malformed_payload', 'google returned a result without geometry.location.');
   }
 
-  const latitude = toFiniteCoordinate(location.lat);
-  const longitude = toFiniteCoordinate(location.lng);
+  const latitude = toFiniteCoordinate(location.lat, AXIS_LATITUDE);
+  const longitude = toFiniteCoordinate(location.lng, AXIS_LONGITUDE);
   if (latitude === null || longitude === null) {
-    throw createProviderError('google', 'malformed_payload', 'google returned coordinates that are not finite numbers.');
+    throw createProviderError(
+      'google',
+      'malformed_payload',
+      'google returned coordinates that are not finite numbers within the valid latitude and longitude range.'
+    );
   }
 
-  // Unlike Census and Nominatim, Google does publish match-quality signals, so a
-  // mapping here rests on something real: `location_type` states how the coordinate
-  // was obtained, and `partial_match` states that the geocoder did not match the
-  // request exactly. Both are Google's own claims about the match.
-  //
-  // The numbers, though, are this service's. Google publishes ordered categories,
-  // not a score, so the values below - and halving on a partial match - are a
-  // service-local heuristic that preserves Google's ordering on the 0..1 scale the
-  // common contract needs. They are not comparable with another provider's
-  // confidence, which is why `provider` is part of the result.
+  // Unlike Census and Nominatim, Google publishes match-quality signals, so the mapping
+  // rests on something real: `location_type` states how the coordinate was obtained and
+  // `partial_match` states that the geocoder did not match the request exactly. The
+  // numbers, though, are this service's - Google publishes ordered categories rather than
+  // a score - so the values here, and halving on a partial match, are a service-local
+  // heuristic preserving that ordering on the common 0..1 scale, not comparable with
+  // another provider's confidence. That is why `provider` is part of the result.
   const locationType = typeof best.geometry?.location_type === 'string' ? best.geometry.location_type : null;
   const isPartial = best.partial_match === true;
   const baseConfidence = locationType === null ? null : GOOGLE_CONFIDENCE_BY_LOCATION_TYPE[locationType] ?? null;
 
-  // An absent or unrecognized location_type leaves nothing to grade, so the result
-  // reports the coordinate with the quality unstated rather than assuming the
-  // worst tier. Previously this defaulted to APPROXIMATE / 0.4, which asserted a
-  // grade Google had not given.
+  // An absent or unrecognized location_type leaves nothing to grade, so the result reports
+  // the coordinate with its quality unstated rather than defaulting to the worst tier,
+  // which would assert a grade Google had not given.
   if (baseConfidence === null) {
     return { latitude, longitude, provider: 'google', confidence: null, match_type: MATCH_TYPE_UNKNOWN };
   }
@@ -3522,21 +3749,23 @@ async function geocodeWithGoogle(query, timeoutMs, signal) {
  * `SMARTYSTREETS_AUTH_TOKEN`, issued together as a key pair in the SmartyStreets
  * account console; both must be set.
  *
- * Confidence is derived from `metadata.precision`, whose documented values are
- * `Unknown`, `Zip5` through `Zip9`, `Street`, `Parcel`, and `Rooftop`. Only
- * `Rooftop` maps to `exact`: `Parcel` is a property-parcel centroid, which the
- * provider's own guidance warns can sit far from the building, and `Street` is a
- * position interpolated along the street from the house number. The numeric scale is
- * this service's heuristic over the provider's ordering, not a Smarty score, and is
- * not comparable with another provider's `confidence`. An undocumented precision is
- * refused rather than graded.
+ * **Both are sent as an `Authorization: Basic` header, never as query parameters.**
+ * Smarty accepts either and documents Basic for server-to-server use; the difference is
+ * what each form leaves at rest. A query string is copied into proxy access logs,
+ * provider-side request logs, and tracing spans as a matter of routine, and
+ * `SMARTYSTREETS_AUTH_TOKEN` is a secret, so every copy is the secret in plain text
+ * somewhere nobody reviews. A deployment should still confirm that whatever fronts this
+ * service redacts `Authorization` rather than logging it.
  *
- * The `Street`, `Parcel`, and `Rooftop` tiers require the US Rooftop Geocoding
- * subscription; on the basic plan the best available precision is `Zip9`.
- *
- * This provider is reachable only by setting `GEOCODING_PROVIDER=smartystreets`.
- * It is deliberately absent from the fallback chain, whose order the specification
- * fixes as Census, Nominatim, Google.
+ * Confidence is derived from `metadata.precision`, whose documented values are `Unknown`,
+ * `Zip5` through `Zip9`, `Street`, `Parcel`, and `Rooftop`. Only `Rooftop` maps to `exact`:
+ * `Parcel` is a property-parcel centroid the provider's own guidance warns can sit far from
+ * the building, and `Street` is interpolated along the street from the house number. The
+ * numeric scale is this service's heuristic over that ordering rather than a Smarty score,
+ * and an undocumented precision is refused rather than graded. The `Street`, `Parcel`, and
+ * `Rooftop` tiers require the US Rooftop Geocoding subscription; the basic plan tops out at
+ * `Zip9`. This provider is reachable only by setting `GEOCODING_PROVIDER=smartystreets`,
+ * being deliberately absent from the specification's Census, Nominatim, Google chain.
  *
  * @param {string} query - One-line address query.
  * @param {number} timeoutMs - Per-attempt timeout in milliseconds; 5000 for this
@@ -3548,11 +3777,18 @@ async function geocodeWithGoogle(query, timeoutMs, signal) {
  * with no coordinates.
  * @throws {Error} With `errorType` `geocoding_error` and `retryable` false when
  * either credential is missing; otherwise when the request times out, the provider
- * answers with a non-2xx status, or the payload is not an array of candidates
- * carrying documented precision and finite coordinates.
+ * answers with a non-2xx status or a redirect, or the payload is not an array of
+ * candidates carrying documented precision and coordinates that are finite and inside
+ * the valid latitude and longitude range.
  * @example
- * await geocodeWithSmartyStreets('2763 BELL RD, MANSFIELD, OH 44904', 5000);
- * // { latitude: 40.71295, longitude: -82.61324, provider: 'smartystreets', confidence: 1, match_type: 'exact' }
+ * // With SMARTYSTREETS_AUTH_ID and SMARTYSTREETS_AUTH_TOKEN both set in the process
+ * // environment. The coordinates and the grade follow `metadata.precision`, which
+ * // depends on the address and on the plan the credentials belong to, so they are not
+ * // reproduced here: only a `Rooftop` precision is graded `exact`, and on the basic plan
+ * // the best available precision is `Zip9`.
+ * const result = await geocodeWithSmartyStreets('2763 BELL RD, MANSFIELD, OH 44904', 5000);
+ * // result.provider === 'smartystreets'
+ * // result.latitude and result.longitude are finite numbers
  * @see Technical Specification 6.3.4.1, 6.3.4.3
  */
 async function geocodeWithSmartyStreets(query, timeoutMs, signal) {
@@ -3567,24 +3803,36 @@ async function geocodeWithSmartyStreets(query, timeoutMs, signal) {
   }
 
   const url = new URL(SMARTYSTREETS_ENDPOINT);
-  url.searchParams.set('auth-id', authId);
-  url.searchParams.set('auth-token', authToken);
   url.searchParams.set('street', query);
   url.searchParams.set('candidates', '1');
 
-  // `Content-type` is sent because the US Street API reference lists it among the
-  // headers required for all requests. The same page's own GET examples omit it, so
-  // the requirement is ambiguous as published; it is sent anyway because a header a
-  // server ignores costs nothing, while a missing required header can be rejected. It
-  // describes the response this client will accept, since a GET carries no body of its
-  // own to describe.
+  // The credentials travel in an `Authorization` header, not in the query string.
+  //
+  // Both forms authenticate, and Smarty documents HTTP Basic as the server-to-server
+  // option, but they do not leak alike. A URL is retained in far more places than a
+  // request header: proxy and load-balancer access logs, provider-side request logs,
+  // APM and tracing spans, and any `Referer` a subsequent request carries. `auth-token`
+  // is a secret, so every one of those is a copy of it sitting in plain text somewhere
+  // nobody audits. A header is at least redactable by convention and by default in most
+  // log tooling. The transport is HTTPS either way, so this is about what survives at
+  // rest after a request nobody thought about again.
+  //
+  // `Content-type` is sent because the US Street API reference lists it among the headers
+  // required for all requests. It is redundant by HTTP semantics: `Content-Type`
+  // describes the representation being SENT, and this GET has no body to describe -
+  // negotiating the response is `Accept`'s job, which is why both headers are here. The
+  // provider's own GET examples omit it, so the requirement is ambiguous as published; it
+  // is sent anyway because a header the server ignores costs nothing while a missing
+  // required header can be rejected.
   const response = await fetchProvider(url, 'smartystreets', timeoutMs, signal, {
     Accept: 'application/json',
-    'Content-type': 'application/json'
+    'Content-type': 'application/json',
+    Authorization: `Basic ${Buffer.from(`${authId}:${authToken}`, 'utf8').toString('base64')}`
   });
 
-  // As with Google, the URL is withheld from any message because it carries
-  // credentials.
+  // The URL no longer carries the credentials, but it is still withheld from every
+  // message this adapter raises - as it is for every provider - because a message that
+  // quotes a request URL is one refactor away from quoting one that does.
   const candidates = await readProviderJson(response, 'smartystreets', signal);
 
   // The US Street API answers with a JSON array of candidates. As with Nominatim, a
@@ -3623,19 +3871,22 @@ async function geocodeWithSmartyStreets(query, timeoutMs, signal) {
     );
   }
 
-  const latitude = toFiniteCoordinate(metadata.latitude);
-  const longitude = toFiniteCoordinate(metadata.longitude);
+  const latitude = toFiniteCoordinate(metadata.latitude, AXIS_LATITUDE);
+  const longitude = toFiniteCoordinate(metadata.longitude, AXIS_LONGITUDE);
   if (latitude === null || longitude === null) {
     // `Unknown` precision with no coordinates is Smarty saying it verified the
     // address but has no geocode for it, which is a genuine no-match. Any other
-    // precision promises a coordinate, so its absence is a broken payload.
+    // precision promises a coordinate, so its absence is a broken payload. Note this
+    // treats an out-of-range coordinate under `Unknown` precision as a no-match too,
+    // which is the conservative reading: the provider has already said it has no
+    // usable geocode, so there is nothing to salvage either way.
     if (precision === 'Unknown') {
       return null;
     }
     throw createProviderError(
       'smartystreets',
       'malformed_payload',
-      'smartystreets returned coordinates that are not finite numbers.'
+      'smartystreets returned coordinates that are not finite numbers within the valid latitude and longitude range.'
     );
   }
 
@@ -3665,57 +3916,54 @@ async function geocodeWithSmartyStreets(query, timeoutMs, signal) {
 /**
  * Attempts an operation, retrying it with exponential backoff.
  *
- * The operation runs `retries + 1` times at most. The delay before attempt *n* is
- * 500 milliseconds multiplied by two raised to *n* minus two - 500 ms before the
- * second attempt, 1000 ms before the third - so a provider that is briefly
- * saturated gets progressively more room to recover instead of being hit again
- * immediately.
+ * The operation runs `retries + 1` times at most. Each computed wait is drawn uniformly
+ * from the lower half of an interval that doubles per attempt - `[250, 500)` ms before
+ * the second attempt and `[500, 1000)` ms before the third - so a briefly saturated
+ * provider gets progressively more room while no two callers wait the same amount. That
+ * is equal jitter: half the interval fixed, half random, which preserves the mean
+ * spacing instead of halving it as full jitter over `[0, interval)` would.
  *
- * Retrying is opt-in, not the default. Only an error that says so - `retryable`
- * set to true - is attempted again; anything else is rethrown immediately. That
- * direction matters: a failure of unknown character is far more often a permanent
- * one (a rejected credential, a malformed request, a schema the adapter cannot read)
- * than a transient one, and retrying those spends the request's budget, and a
- * metered provider's quota, to arrive at the same answer. `readProviderJson` and the
- * adapters decide which failures qualify.
+ * Retrying is opt-in. Only an error marked `retryable` is attempted again; anything else
+ * is rethrown immediately, because a failure of unknown character is far more often
+ * permanent - a rejected credential, a malformed request, a schema the adapter cannot
+ * read - and retrying those spends the request's budget, and a metered provider's quota,
+ * to arrive at the same answer. `readProviderJson` and the adapters decide what qualifies.
  *
- * When a provider supplied a `Retry-After` the wait honors it in place of the
- * computed backoff, since the server's own estimate of when it will be ready beats
- * this module's guess - but only when it fits. A delay longer than one minute, or
- * longer than what remains of the request's own 30-second deadline, is treated as a
- * refusal rather than as an instruction: the attempt fails now instead of sleeping
- * toward a deadline it cannot beat. Ignoring the header and retrying after 500 ms
- * would be the worst of the three options, since it hits a provider immediately after
- * being told to stop.
- *
- * The computed backoff carries jitter; a server-directed delay does not. Jitter
- * exists because a synchronized fleet retrying on an identical 500/1000 ms schedule
- * reconverges on the provider in a thundering herd, turning one transient failure into
- * a repeated one. Spreading each waiter over its own interval breaks that up. A
- * `Retry-After` is left exactly as asked, because a provider that named an instant
- * should not have this module scatter its callers around it.
+ * A provider-supplied `Retry-After` replaces the computed backoff and is not jittered,
+ * since a server that named an instant should not have its callers scattered around it -
+ * but only up to a one-minute ceiling, twice the whole request budget, above which the
+ * attempt ends at once with the provider's error intact. A delay under the ceiling is
+ * waited out and is *not* weighed against the time the request has left, because this
+ * function holds a cancellation signal rather than a deadline; the abortable sleep is what
+ * ends a wait the request cannot afford, propagating that cancellation instead of trying
+ * again. Measured: `Retry-After: 1` produces a second attempt 1002 to 1014 ms later;
+ * `Retry-After: 300` ends the attempt in about a millisecond; a 30-second delay under a
+ * signal expiring at 500 ms ends at 502 to 512 ms.
  *
  * @param {RetryableOperation} operation - The asynchronous operation to attempt.
- * @param {number} retries - Number of retries after the first attempt: 1 for
- * Census and Nominatim, 2 for Google and SmartyStreets.
- * @param {?AbortSignal} [signal] - Operation signal. Makes the backoff wait
- * interruptible and stops the loop once cancelled, since the budget that would fund a
- * further attempt is the budget that just expired.
- * @returns {Promise<?GeocodeResult>} Whatever the operation resolves with on its
- * first successful attempt.
- * @throws {Error} The error from the final attempt, once the budget is exhausted, the
- * first non-retryable error, or the retryable error whose requested delay could not be
- * afforded.
+ * @param {number} retries - Number of retries after the first attempt: 1 for Census and
+ * Nominatim, 2 for Google and SmartyStreets.
+ * @param {?AbortSignal} [signal] - Operation signal. Makes the backoff wait interruptible
+ * and stops the loop once cancelled, since the budget that would fund a further attempt
+ * is the budget that just expired.
+ * @returns {Promise<?GeocodeResult>} Whatever the operation resolves with on its first
+ * successful attempt.
+ * @throws {Error} The error from the final attempt once the budget is exhausted, the
+ * first non-retryable error, or the retryable error whose requested delay exceeded the
+ * one-minute ceiling. When the operation is cancelled during a backoff wait, the signal's
+ * own abort reason propagates in place of any of those.
  * @example
+ * // Census gets one retry, so the operation runs at most twice; a retryable failure on
+ * // the first attempt is followed by a wait in [250, 500) ms.
  * await withRetry(() => geocodeWithCensus(query, 10000), 1);
  * @see Technical Specification 6.3.5.1
  */
 async function withRetry(operation, retries, signal) {
-  // The retry budget differs per provider for a reason worth stating: Census and
-  // Nominatim are free but slower, so one extra attempt against a 10-second
-  // timeout is a cheap way to ride out a hiccup, while Google and SmartyStreets are
-  // fast but metered, so a shorter 5-second timeout with two retries spends the
-  // same wall-clock budget in smaller, more responsive units.
+  // The retry budget differs per provider for a reason worth stating: Census and Nominatim
+  // carry no per-request charge but are slower, so one extra attempt against a 10-second
+  // timeout is a cheap way to ride out a hiccup, while Google and SmartyStreets are fast
+  // but charge per request, so a shorter 5-second timeout with two retries spends the same
+  // wall-clock budget in smaller, more responsive units.
   // Source: Technical Specification 6.3.4.1, 6.3.5.1
   const attempts = retries + 1;
   let lastError;
@@ -3741,28 +3989,25 @@ async function withRetry(operation, retries, signal) {
         break;
       }
 
-      // A server-supplied Retry-After replaces the computed backoff rather than
-      // adding to it: the provider knows when it will be ready and this module does
-      // not. The wait is abortable, so a client that disconnects mid-backoff stops
-      // the run instead of holding it for the remaining delay.
+      // A server-supplied Retry-After replaces the computed backoff rather than adding to
+      // it: the provider knows when it will be ready and this module does not.
       let delayMs;
       if (typeof error.retryAfterMs === 'number') {
-        // Asked for a delay this request cannot afford, so the attempt ends here.
-        // Sleeping toward an instant past the deadline would spend the remaining
-        // budget and still fail; retrying sooner than asked would hit a provider that
-        // has just said not to. Failing now is the only option that is both honest
-        // about the outcome and respectful of the provider.
+        // Above the ceiling the attempt ends here rather than sleeping toward an instant
+        // this request cannot reach, and rather than retrying sooner than asked, which
+        // would hit a provider that has just said not to. Below it the delay is waited out
+        // as asked, unweighed against the time left, because the abortable sleep already
+        // ends it if the deadline fires - see this function's documentation.
         if (error.retryAfterMs > RETRY_AFTER_CEILING_MS) {
           break;
         }
         delayMs = error.retryAfterMs;
       } else {
-        // Exponential backoff with full jitter over the computed interval. Doubling
-        // per attempt gives a saturated provider progressively more room; the random
-        // component keeps a fleet of instances from reconverging on it in lockstep,
-        // which is what turns one provider hiccup into a self-sustained outage. The
-        // window is [base/2, base), so the mean spacing is preserved rather than
-        // halved.
+        // Equal jitter over the doubling interval: half of it is fixed and half random, so
+        // the window is [base/2, base) and the mean spacing is preserved rather than halved
+        // as it would be under full jitter. The random component is what keeps a fleet of
+        // instances from reconverging on a recovering provider in lockstep, which is how
+        // one hiccup becomes a self-sustained outage.
         const backoffMs = RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
         delayMs = backoffMs / 2 + Math.random() * (backoffMs / 2);
       }
@@ -3837,31 +4082,21 @@ module.exports = {
 // Starting the server is guarded so that requiring this module - to reuse the
 // pipeline functions, for instance - does not bind a port as a side effect.
 if (require.main === module) {
-  // A startup failure has to be silent, and both of its shapes are handled here.
-  // Left alone, an unbindable port becomes an unhandled 'error' event and a bad PORT
-  // becomes an uncaught exception; either way Node prints a stack trace naming the
-  // absolute path of this file and the internals of its own net module. This service
-  // emits no output the specification does not call for, and a stack trace on a
-  // container's stderr is both unrequested output and an unnecessary disclosure of
-  // the filesystem layout.
-  //
-  // The exit status carries the signal instead. A non-zero exit is what an
-  // orchestrator, a shell, and a supervisor all already read, so nothing is lost by
-  // saying it that way - the README's troubleshooting section documents `echo $?` as
-  // the check. The failure is not swallowed; it is reported through the channel that
-  // does not require writing anything.
-  //
-  // Both handlers are installed only on this path. A caller that imports the module
-  // and calls startServer itself keeps the documented behavior - a synchronous
-  // RangeError for a bad port, and a normal 'error' event for a bind failure - so
-  // this changes nothing for programmatic use.
+  // A startup failure has to be silent, and both of its shapes are handled here: left
+  // alone, an unbindable port becomes an unhandled 'error' event and a bad PORT an uncaught
+  // exception, and either way Node prints a stack trace naming this file's absolute path
+  // and its own net internals - unrequested output, and a needless disclosure of the
+  // filesystem layout. The exit status carries the signal instead, which an orchestrator,
+  // a shell and a supervisor all already read; the README documents `echo $?` as the check.
+  // Both handlers are installed only on this path, so a caller that imports the module and
+  // calls startServer itself keeps the documented behavior.
   try {
     const server = startServer();
     server.on('error', () => {
-      // No close() call here. After a failed listen the handle is already released,
-      // so there is nothing holding the loop open and the process exits on its own
-      // with this status; calling close() on a server that never listened would
-      // itself emit another 'error' and re-enter this handler.
+      // No close() call: after a failed listen the handle is already released, so nothing
+      // holds the loop open and the process exits on its own with this status, whereas
+      // close() on a server that never listened would emit another 'error' and re-enter
+      // this handler.
       process.exitCode = 1;
     });
   } catch {

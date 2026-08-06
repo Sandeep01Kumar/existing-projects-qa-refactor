@@ -27,13 +27,19 @@ curl -s -X POST http://localhost:8000/api/address \
 3. [Overview](#overview)
 4. [Architecture at a Glance](#architecture-at-a-glance)
 5. [Prerequisites](#prerequisites)
+    - [The runtime version is a security control](#the-runtime-version-is-a-security-control)
 6. [Setup Instructions](#setup-instructions)
+    - [Supply chain and reproducibility](#supply-chain-and-reproducibility)
 7. [Quick Start](#quick-start)
 8. [API Documentation](#api-documentation)
 9. [Data Contract](#data-contract)
 10. [Code Walkthrough](#code-walkthrough)
 11. [Configuration Reference](#configuration-reference)
+    - [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs)
+    - [Privacy and data sharing](#privacy-and-data-sharing)
+    - [Running the `nominatim` provider](#running-the-nominatim-provider)
 12. [Deployment](#deployment)
+    - [Mandatory edge controls](#mandatory-edge-controls)
 13. [Observability and Health](#observability-and-health)
 14. [Performance Characteristics](#performance-characteristics)
 15. [Troubleshooting](#troubleshooting)
@@ -71,7 +77,7 @@ Every address travels the same four-stage pipeline — parse, validate, normaliz
 
 ## Architecture at a Glance
 
-Five endpoints in front, one pipeline in the middle, four interchangeable providers behind. There is no database, no cache, and no queue — a request is answered from the data it carries plus one upstream geocoding call. The absence of a cache is worth noting rather than glossing: it means repeat traffic reaches the providers, which matters for the metered ones and is an explicit obligation for [`nominatim`](#running-the-nominatim-provider).
+Five endpoints in front, one pipeline in the middle, four interchangeable providers behind. There is no database, no cache, and no queue — a request is answered from the data it carries plus **at least one and at most seven** upstream geocoding calls, depending on the configured provider and how many of those calls fail. [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs) gives the exact arithmetic; [Privacy and data sharing](#privacy-and-data-sharing) says which providers may see the address and what they may retain. The absence of a cache is worth noting rather than glossing: it means repeat traffic reaches the providers every time, which matters for the metered ones and is an explicit obligation for [`nominatim`](#running-the-nominatim-provider).
 
 ```mermaid
 flowchart TB
@@ -125,10 +131,14 @@ flowchart TB
     SEL -.->|"fallback: census, then nominatim, then google<br/>tried in order, first match wins"| G1
 
     DS -.->|"readability and row count, for the readiness probe"| E5
-    SEL -.->|"resolved chain, credentials, and endpoint reachability<br/>for the readiness probe"| E5
+    SEL -.->|"resolved chain and its credentials<br/>for the readiness probe"| E5
 ```
 
-**One provider is called per address, not four.** `geocodeAddress` does not fan out: `selectProvider` resolves `GEOCODING_PROVIDER` to a chain of one — or, for `fallback`, to Census then Nominatim then Google — and the chain is walked in order until one answers. The four edges above are the five configurable outcomes, not four concurrent calls. `/ready` is drawn against both of the things it actually checks, the dataset and the resolved provider chain; see [`GET /ready`](#api-documentation) for what that verdict does and does not cover.
+**Nothing fans out, but the chain does walk.** `geocodeAddress` never calls providers concurrently: `selectProvider` resolves `GEOCODING_PROVIDER` to a chain — one provider for the four named values, or Census then Nominatim then Google for `fallback` — and walks it in order, stopping at the first provider that returns a match. The four edges above are the five configurable outcomes, not four concurrent calls.
+
+That is **not** the same as "one call per address", and the difference matters for both cost and disclosure: a chain link that fails is retried on its own budget, and a chain link that answers with no match hands on to the next. So the same normalized address can reach up to three different companies and cost up to seven upstream requests. See [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs) for the arithmetic, and [Privacy and data sharing](#privacy-and-data-sharing) for who sees what.
+
+`/ready` is drawn against both of the things it actually checks, the dataset and the resolved provider chain; see [`GET /ready`](#api-documentation) for what that verdict does and does not cover.
 
 *Source: Technical Specification §7.2.1 (programmatic interaction boundary), §6.3.1.1 (integration architecture), §6.3.4.2 (provider fallback order), §6.3.4.3 (provider selection).*
 
@@ -140,7 +150,7 @@ flowchart TB
 
 | Requirement | Version | Why this version |
 |-------------|---------|------------------|
-| Node.js | **24.19.0 LTS ("Krypton")** or newer | `package.json` declares `"engines": { "node": ">=24.0.0" }`. The service uses the global `fetch` and `AbortSignal.timeout`, both of which need a modern runtime. |
+| Node.js | **exactly 24.19.0 LTS ("Krypton") or a later 24.x patch** | A security floor, not a preference — see [The runtime version is a security control](#the-runtime-version-is-a-security-control) below. The service also uses the global `fetch` and `AbortSignal.timeout`, which need a modern runtime. |
 | npm | **11.17.0** | Ships with Node.js 24.19.0. Installs the one development dependency. |
 
 Check what you have before going further:
@@ -153,6 +163,27 @@ npm --version    # 11.17.0
 An older Node.js line prints an `EBADENGINE` warning during `npm install` and may fail at runtime. There is nothing else to install — no database, no message broker, no Python toolchain.
 
 Network access is needed only for geocoding. The parse, validate, and normalize stages are entirely local.
+
+<a id="the-runtime-version-is-a-security-control"></a>
+
+### The runtime version is a security control
+
+**Read this before deploying.** `package.json` declares `"engines": { "node": ">=24.0.0" }`. That range is satisfied by Node.js releases carrying publicly disclosed, remotely reachable vulnerabilities that directly affect this service, so **the manifest range is not a safe deployment target and must not be treated as one**. Pin the runtime externally — in your image tag, your platform's runtime setting, and your version manager — to **24.19.0 or a later 24.x patch**.
+
+Two disclosures are the reason, and both land squarely on code paths this service exercises on unauthenticated input:
+
+| Advisory | Rating | Fixed in | Why it matters *here* |
+|----------|--------|----------|-----------------------|
+| **CVE-2026-21717** — V8 hashes integer-like strings to their numeric value, so hash collisions in V8's internal string table are predictable. Crafted input forces mass collisions and degrades the process. Disclosed in the March 24, 2026 security releases. | Medium | **24.14.1** | The documented trigger is an HTTP handler that calls `JSON.parse()` on a request body. That is exactly what `readJsonBody` does, on unauthenticated input, for `POST /api/address` and `POST /api/addresses`. The published guidance is explicit that edge rate limiting does **not** fully mitigate it, because a small number of large crafted payloads suffices — so this service's 1 MiB body ceiling and 1000-address limit reduce the blast radius but do not close the hole. Only the patched runtime does. |
+| **The July 29, 2026 security releases** — 11 CVEs, three rated High. Two are HTTP/2 flaws (retained header blocks evading `maxSessionMemory`, and a heap use-after-free); one is a Permission Model escape. The batch also fixed HTTP header-count handling in which Node.js could omit headers beyond `maxHeadersCount` from `req.headers` and `req.rawHeaders` while still using them internally for message framing — a request-desynchronization hazard for forwarding proxies. | up to High | **24.18.1** | This service is designed to run behind a reverse proxy (see [TLS termination](#tls-termination)), which is precisely the topology the header-framing desync affects. Anything below 24.18.1 carries it. |
+
+Node.js **24.19.0** is the current patched Active LTS release and is the version this documentation was written and measured against. Because `24.19.0 > 24.18.1 > 24.14.1`, it carries both sets of fixes.
+
+One nearby advisory that does **not** apply, stated so you do not have to guess: the July batch fixed a `dns.resolveAny()` abort on replies carrying more than 256 A records. This service never calls `resolveAny`, and in fact performs no DNS resolution of its own at all — it imports `node:http`, `node:fs`, `node:path` and `node:url` only, and leaves name resolution to `fetch` — so that specific issue is not reachable through this code. Upgrade anyway for the other ten.
+
+**Why the manifest is not simply narrowed to `>=24.19.0 <25`.** The `engines.node` literal is fixed by this project's authoring specification and is out of scope for change here, so the floor is enforced *outside* the manifest instead: by this section, by the version-pinned and digest-pinned base image in [Container build](#container-build), and by the runtime setting in [Managed platform](#managed-platform). Verify it in your own pipeline rather than trusting the manifest — `node --version` before the service starts is the cheapest check available. If you are able to change the manifest in your fork, narrowing it to `>=24.19.0 <25` is the better fix and makes `npm install` enforce the floor for you.
+
+Source: `package.json`; `server.js` `readJsonBody`. Advisory references are listed under [External policy and reference material](#external-policy-and-reference-material).
 
 ---
 
@@ -177,7 +208,7 @@ npm install
 
 This installs one **direct** dependency, `jsdoc@4.0.5`, together with the transitive tree JSDoc itself requires — 30 packages in total, which `npm install` reports as `added 30 packages` and `npm ls --all --parseable` lists as 31 lines including the project root. Only the direct entry appears in `package.json`; the rest are JSDoc's own dependencies and are not this project's choices.
 
-It is a development dependency used to render the API reference; **the service itself has no runtime dependencies**, so a production install can use `npm install --omit=dev` and get an empty `node_modules`.
+It is a development dependency used to render the API reference; **the service itself has no runtime dependencies**. So this step belongs to *documentation work only* — running the service needs no `npm install` at all, and a deployment image should not contain one. `npm install --omit=dev` would produce an empty `node_modules` while still contacting the registry to resolve the dev tree's metadata, which is a network dependency and a supply-chain surface bought for nothing; see [Supply chain and reproducibility](#supply-chain-and-reproducibility) and [Container build](#container-build).
 
 ### 3. Configure the environment
 
@@ -201,19 +232,36 @@ Source: `.env.example`; Technical Specification §6.3.4.3
 **`GEOCODING_PROVIDER` has no default and must be set.** Leaving it blank is a configuration error, not an implicit `fallback`. The service will not decide on your behalf which upstream endpoints a deployment contacts or whose quota it spends — if the Census → Nominatim → Google chain is what you want, ask for it by name:
 
 ```bash
-GEOCODING_PROVIDER=census      # no credential needed
+GEOCODING_PROVIDER=census      # no credential needed — the recommended value
 GEOCODING_PROVIDER=fallback    # the chain: Census, then Nominatim, then Google
 ```
 
-`census` and `nominatim` need no credential, so `fallback` runs with `GEOCODING_PROVIDER` alone: the chain reaches Google only when both free providers fail to resolve an address, and it reports `geocoding_error` for that address if `GOOGLE_MAPS_API_KEY` is unset when it gets there. Setting the key is what turns the third link on.
+`census` and `nominatim` need no credential, so `fallback` starts with `GEOCODING_PROVIDER` alone: the chain reaches Google only when both free providers fail to resolve an address, and it reports `geocoding_error` for that address if `GOOGLE_MAPS_API_KEY` is unset when it gets there. Setting the key is what turns the third link on. Note that `fallback` includes the `nominatim` leg, so before deploying either value read [Running the `nominatim` provider](#running-the-nominatim-provider) — the public OpenStreetMap instance is not a lawful target for this service, and `census` alone is the setting that needs nothing else.
 
-> **Keep `.env` out of version control.** It holds provider credentials once you fill it in. `.gitignore` excludes `.env`, and `.env.example` — which must stay committed — is unaffected because the exclusion names `.env` exactly.
+> **⚠ Before you choose `nominatim` or `fallback`, read [Running the `nominatim` provider](#running-the-nominatim-provider).** Both values reach the public OpenStreetMap Nominatim instance, and this service cannot satisfy that instance's usage policy — it has no cache and paces per process rather than per deployment. Both values are therefore **not deployable against the public endpoint**, which makes `census` the right choice for most deployments. `GEOCODING_PROVIDER` is validated, not filtered: the service will start and run with either value because the specification enumerates them, so nothing in the code will stop you.
 
-The service reads configuration from the process environment; it does not parse `.env` itself, so export the values or use a process manager that does:
+> **⚠ `.env` is *not* excluded by `.gitignore`, and it will hold your credentials.** This repository's `.gitignore` contains exactly two patterns, `node_modules/` and `docs/api/`, so a `.env` you create in the repository root is an untracked file that `git add .` will happily stage. Keeping it out of history is therefore **your** responsibility, and there are three ways to discharge it, in descending order of preference:
+>
+> 1. **Do not create the file here at all.** Export the values, or let your process manager, container runtime, or platform secret store supply them — see the options below. This is the only approach with nothing to leak.
+> 2. **Keep the file outside the working tree** and point Node at it: `node --env-file=/etc/geocoding/geocoding.env server.js`. A path outside the repository cannot be staged from it.
+> 3. **If you do create `./.env`,** add it to your global gitignore (`git config --global core.excludesFile`) or to `.git/info/exclude`, which is local to your clone and not committed. Do not add it to this repository's `.gitignore`: that file's contents are fixed by the project plan.
+>
+> `.env.example` itself holds only empty placeholders, is safe to commit, and must stay committed.
+
+The service reads configuration from the process environment and nothing else — it does not open `.env`, because it has no runtime dependencies and no dotenv loader. Choose one of these:
 
 ```bash
-set -a; . ./.env; set +a
+# A. Export the values in your shell. Nothing is written to disk.
+export GEOCODING_PROVIDER=census
+npm start
+
+# B. Let Node read a KEY=value file with its own built-in flag.
+node --env-file=.env server.js
 ```
+
+**Do not source `.env` with the shell.** A line such as `set -a; . ./.env; set +a` does not read the file as key/value pairs — `.` executes it as a shell script, so a value containing `$(…)`, backticks, or a `;` runs as a command with your privileges. That turns a configuration file, which is exactly the kind of file that gets pasted around and pulled from a colleague or a wiki, into an execution vector. `node --env-file` parses `KEY=value` and evaluates nothing.
+
+Note that option B replaces `npm start`, because `npm start` runs `node server.js` without the flag and therefore does not read `.env`. For anything beyond a local machine, prefer a platform secret store injecting real environment variables over any file at all — see [Deployment](#deployment).
 
 ### 4. Start the service
 
@@ -235,14 +283,18 @@ Real response:
 HTTP/1.1 200 OK
 Content-Type: application/json
 Content-Length: 15
-Date: Thu, 06 Aug 2026 11:58:52 GMT
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+Date: Thu, 06 Aug 2026 18:23:52 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 
 {"status":"ok"}
 ```
 
-Then confirm the dependencies the service needs — the dataset, and a provider that is both configured and reachable:
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff` accompany every response this service writes, whatever its status — see [Response headers](#response-headers).
+
+Then confirm the dependencies the service reads — the dataset, and a configured provider with the credentials it needs:
 
 ```bash
 curl -s http://localhost:8000/ready
@@ -260,6 +312,40 @@ An unset variable fails the probe rather than defaulting:
 ```json
 {"status":"not_ready","provider":null,"dataset_records":0,"message":"GEOCODING_PROVIDER is not set. Set it to one of census, nominatim, google, smartystreets, fallback."}
 ```
+
+<a id="supply-chain-and-reproducibility"></a>
+
+### Supply chain and reproducibility
+
+This applies to the **documentation build only**. The service has zero runtime dependencies, so nothing in this subsection touches the code path that serves requests — which is also the single largest thing working in your favour here.
+
+**What is and is not reproducible, stated plainly.** `package.json` pins the one direct dependency exactly, at `jsdoc@4.0.5`. It does **not** pin that package's own dependencies, and **this repository intentionally ships no `package-lock.json`** — the lockfile is excluded by the project plan that governs these files. Two consequences follow, and neither should be discovered later:
+
+- **A fresh `npm install` can produce a different tree than the one measured here.** JSDoc's transitive dependencies are declared as ranges, so they resolve to whatever satisfies them on the day you install. The closure measured for this documentation was **30 packages** (31 lines from `npm ls --all --parseable`, counting the project root). Yours may differ.
+- **`npm ci` cannot be used, and `npm audit` does not work.** Both read a lockfile. `npm ci` fails outright; `npm audit` exits with `ENOLOCK`. Any pipeline step that assumes either is available will fail here, and that is a property of the repository rather than a misconfiguration on your side.
+
+**What was verified, and how.** With the 30-package closure installed on Node 24.19.0, `npm audit --audit-level=low` reported **0 vulnerabilities**. That is a point-in-time result for one resolved tree, not a standing guarantee for the tree you will resolve — which is exactly why the procedure below is a per-build obligation and not a one-time check.
+
+**The procedure to follow, given no lockfile:**
+
+| # | Step | Why |
+|---|------|-----|
+| 1 | Build documentation in an **isolated environment with no secrets present** — no `GOOGLE_MAPS_API_KEY`, no SmartyStreets credentials, no cloud tokens. | An install runs third-party code paths you did not review. Anything not in the environment cannot be exfiltrated from it. |
+| 2 | Install with **`npm install --ignore-scripts`**. | Lifecycle scripts (`preinstall`, `install`, `postinstall`) execute arbitrary code from every package in the tree at install time. Disabling them removes the single largest install-time execution surface. JSDoc's tree does not need them to render documentation. |
+| 3 | **Independently verify registry integrity and advisories on every build** — resolve the tree, then check it against an advisory source that does not depend on a lockfile. Record the resolved versions with `npm ls --all` as the build's provenance. | With no lockfile, "it was clean last time" carries no information about this time. Recording the resolved tree is what makes an after-the-fact investigation possible. |
+| 4 | **Never install dependencies in the runtime image.** | The runtime needs none — see [Container build](#container-build), where the install step is deliberately absent. An image with no `node_modules` has no dependency supply chain to attack. |
+| 5 | Do not treat `npx`-invoked tooling as pinned. | Pinning `http-server@14.1.1` pins the top level only; its transitives still resolve fresh. Fine for an optional local preview, not for a build step. |
+
+```bash
+# The documentation build, as it should be run.
+npm install --ignore-scripts
+npm ls --all          # record this output as the build's provenance
+npm run docs
+```
+
+**If you can authorize it, commit a reviewed lockfile instead.** A committed `package-lock.json` is the better answer to all of this: it makes the tree byte-reproducible, re-enables `npm ci`, and makes `npm audit` work. It is excluded here by the governing project plan rather than on technical grounds, so if your fork is not bound by that constraint, adding one supersedes steps 1 through 3 above.
+
+Source: `package.json`; `.gitignore`. Measured on Node 24.19.0 with npm 11.17.0.
 
 ---
 
@@ -298,16 +384,18 @@ Real response, reformatted for reading (the wire format is compact JSON):
     "latitude": 40.712957218126,
     "longitude": -82.613242271636,
     "provider": "census",
-    "confidence": 1,
-    "match_type": "exact"
+    "confidence": null,
+    "match_type": "unknown"
   },
   "errors": []
 }
 ```
 
-Read it right to left through the pipeline: `raw_value` is what you sent, `parsed` is the four components recovered from it, `normalized` is the comparable form, `geocode` is the coordinate the provider returned, and `errors` is empty because all four stages completed.
+Read it left to right through the pipeline: `raw_value` is what you sent, `parsed` is the four components recovered from it, `normalized` is the comparable form, `geocode` is the coordinate the provider returned, and `errors` is empty because all four stages completed.
 
-*Source: `geoaddress-50-csv.csv`:L2 supplied the address; the response was captured from a running service.*
+`confidence` is `null` and `match_type` is `unknown` because **Census publishes no match-quality signal at all** — not because the match is poor. Its `locations/onelineaddress` response carries a coordinate and a matched address and nothing that rates either, so the two fields report absence rather than a number this service would have had to invent. Providers that do publish quality signals populate them; [How `confidence` and `match_type` are derived](#how-confidence-and-match_type-are-derived) gives the per-provider mapping.
+
+*Source: `geoaddress-50-csv.csv`:L2 supplied the address; the response was captured from a running service on Node.js 24.19.0.*
 
 ---
 
@@ -315,7 +403,7 @@ Read it right to left through the pipeline: `raw_value` is what you sent, `parse
 
 ## API Documentation
 
-Five endpoints, no more. Every response body is JSON, and every response carries `Content-Type: application/json`.
+Five endpoints, no more. Every response this service writes is JSON and carries `Content-Type: application/json`, with [one protocol-level exception](#response-headers) that the HTTP layer produces rather than the application.
 
 | Endpoint | Method | Request `Content-Type` | Purpose |
 |----------|--------|------------------------|---------|
@@ -326,6 +414,23 @@ Five endpoints, no more. Every response body is JSON, and every response carries
 | `/ready` | GET | not applicable | Readiness probe |
 
 *Source: Technical Specification §7.2.2, stated identically at §6.3.2.2.*
+
+<a id="response-headers"></a>
+
+### Response headers
+
+Every response written by the application carries these four, on every status code:
+
+| Header | Value | Why |
+|--------|-------|-----|
+| `Content-Type` | `application/json` | Every body is JSON. No charset parameter, because JSON is defined as UTF-8. |
+| `Content-Length` | byte length of the body | Every response is fully buffered before it is written; nothing is chunked. |
+| `Cache-Control` | `no-store` | Request and response bodies carry postal addresses and precise coordinates. Without an explicit directive an intermediary or client may retain a `200`, so this is what keeps location data out of shared caches and on-disk histories. Applied to errors too — a `400` body names the address that failed. |
+| `X-Content-Type-Options` | `nosniff` | Several bodies reflect caller-supplied text (`raw_value`, and the unmatched target in a `404`). Without this a browser may disregard `application/json` and re-interpret the body as a type of its own choosing. |
+
+*Source: `server.js` `sendJson`.*
+
+**The one response the application does not write.** The service passes one transport setting, `requestTimeout` 30000 ms, and Node derives `headersTimeout` from it, so both read 30000 ms on the created server. Node's HTTP layer enforces them itself, and when either expires it emits a minimal `408 Request Timeout` and closes the socket. That response bypasses `sendJson` entirely, so it is **not JSON, does not carry `Content-Type: application/json`, and does not carry either header above** — and `408` is outside the documented `200`/`400`/`413`/`415`/`500` catalogue. It is reachable only by a client that fails to finish sending its request; see [The timeout interaction to know about](#the-timeout-interaction-to-know-about). Intercepting it would mean abandoning Node's own timeout enforcement and re-implementing it, so the exception is documented instead. This is one of the reasons the headers a deployment relies on should also be asserted at the proxy in front — see [TLS termination](#tls-termination).
 
 ### Request lifecycle
 
@@ -360,7 +465,7 @@ Processes one address.
 - **Request `Content-Type`**: `application/json`
 - **Request schema**: `{"address": string}` — the raw address value, four comma-separated components
 - **Success response**: `200` with one `AddressResult` at `row_index` 0
-- **Error responses**: `400` when the body is empty, is not valid JSON, or has no string `address` property; `413` when the body exceeds 1048576 bytes; `415` when the `Content-Type` is not `application/json`; `500` on an unexpected internal failure
+- **Error responses**: `400` when the body is empty, is not valid JSON, or has no string `address` property; `415` when the `Content-Type` is not `application/json`; `500` on an unexpected internal failure
 
 Executed request:
 
@@ -384,7 +489,7 @@ Processes a batch and returns per-item results plus an aggregate count.
 - **Request `Content-Type`**: `application/json`
 - **Request schema**: `{"addresses": string[]}` — at most 1000 entries
 - **Success response**: `200` with `{total, succeeded, failed, results, errors}`, where `results` holds one `AddressResult` per input in request order and `errors` is every structured error across the batch, flattened
-- **Error responses**: `400` when `addresses` is missing or is not an array of strings; `413` when the batch holds more than 1000 addresses or the body exceeds 1048576 bytes; `415` on a wrong `Content-Type`; `500` on an unexpected internal failure
+- **Error responses**: `400` when `addresses` is missing or is not an array of strings; `413` when the batch holds more than 1000 addresses; `415` on a wrong `Content-Type`; `500` on an unexpected internal failure
 
 Executed request:
 
@@ -424,9 +529,8 @@ Nothing is processed and nothing is truncated. A silently shortened batch would 
 ```mermaid
 stateDiagram-v2
     [*] --> Received: POST /api/addresses or /api/upload
-    Received --> SizeValidated: body under 1048576 bytes
-    Received --> Rejected413: body over 1048576 bytes
-    SizeValidated --> Accepted: 1000 or fewer items
+    Received --> SizeValidated: count items or rows while reading
+    SizeValidated --> Accepted: 1000 or fewer items or rows
     SizeValidated --> Rejected413: more than 1000 items or rows
     Accepted --> PerItem: iterate in request order
     PerItem --> ItemSucceeded: four stages completed
@@ -447,33 +551,60 @@ Processes a CSV file.
 
 - **Method and path**: `POST /api/upload`
 - **Request `Content-Type`**: `multipart/form-data` with a boundary parameter
-- **Request schema**: one file part whose filename ends in `.csv` (or whose part `Content-Type` is `text/csv`), containing a header row with an `address` column. At most 1000 data rows.
+- **Request schema**: **exactly one** file part whose filename ends in `.csv` (or whose part `Content-Type` is `text/csv`), containing a header row with an `address` column and at most 1000 data rows. Every part must carry `Content-Disposition`, the body must end with its closing delimiter, and the file content must be valid UTF-8 — the framing is validated rather than searched, so a truncated or ambiguous upload is refused instead of processed as though it were whole
 - **Success response**: `200` with the same aggregate shape as the batch endpoint; `row_index` counts data rows from zero, excluding the header
-- **Error responses**: `400` when the CSV is empty or has no `address` column; `413` when the file holds more than 1000 data rows or the body exceeds 1048576 bytes; `415` when the request is not `multipart/form-data`, the boundary is missing, there is no file part, or the file part is not a CSV; `500` on an unexpected internal failure
+- **Error responses**: `400` when the CSV is empty, has no `address` column, or has invalid RFC 4180 quoting, and when the multipart framing is malformed — no closing delimiter, a part whose header block is unterminated or lacks `Content-Disposition`, more than one file part, or content that is not valid UTF-8; `413` when the file holds more than 1000 data rows (blank lines count); `415` when the request is not `multipart/form-data`, the boundary parameter is missing, duplicated, or not a legal boundary token, there is no file part, or the file part is not a CSV; `500` on an unexpected internal failure
 
 Executed request, against the dataset in this repository:
 
 ```bash
-curl -s -X POST http://localhost:8000/api/upload \
+curl -s -i -X POST http://localhost:8000/api/upload \
   -F 'file=@geoaddress-50-csv.csv'
 ```
 
-Real response, captured in full. Fifty sequential Census round trips took 7.4 seconds, and the body below is the complete 21362 bytes the `Content-Length` announces — nothing is elided, so the aggregate can be checked against the fifty results that produce it:
+Real response headers. Fifty sequential Census round trips took 7.4 seconds, about 147 ms per address:
 
 ```http
 HTTP/1.1 200 OK
 Content-Type: application/json
 Content-Length: 21362
-Date: Thu, 06 Aug 2026 16:52:08 GMT
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+Date: Thu, 06 Aug 2026 18:24:00 GMT
 Connection: keep-alive
 Keep-Alive: timeout=5
 ```
 
+**The body is summarised here rather than reproduced, deliberately.** It is 21362 bytes containing all fifty street addresses paired with the precise coordinates the geocoder returned for them. Those pairs are location data about identifiable premises, and printing them here would publish a geocoded address list in this repository and in the generated HTML — data the source CSV does not contain, since it holds no coordinates. Documentation is not a good reason to create that, so what follows is the response's aggregate shape with the per-item array elided:
+
 ```json
-{"total":50,"succeeded":49,"failed":1,"results":[{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":1,"raw_value":"1415 S Lexington Springmill Rd ,Mansfield,OH, 44903-9422","parsed":{"street":"1415 S Lexington Springmill Rd","city":"Mansfield","state":"OH","zip":"44903-9422"},"normalized":{"street_norm":"1415 S LEXINGTON SPRINGMILL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9422"},"geocode":{"latitude":40.718352265865,"longitude":-82.582982614089,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":2,"raw_value":"2713 Lexington Steam Corners Rd ,Mansfield,OH, 44904-9621","parsed":{"street":"2713 Lexington Steam Corners Rd","city":"Mansfield","state":"OH","zip":"44904-9621"},"normalized":{"street_norm":"2713 LEXINGTON STEAM CORNERS RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9621"},"geocode":{"latitude":40.680398768592,"longitude":-82.610368636167,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":3,"raw_value":"1550 Graham Rd ,Mansfield,OH, 44903-7764","parsed":{"street":"1550 Graham Rd","city":"Mansfield","state":"OH","zip":"44903-7764"},"normalized":{"street_norm":"1550 GRAHAM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7764"},"geocode":{"latitude":40.715947298412,"longitude":-82.59910243121,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":4,"raw_value":"1580 Graham Rd ,Mansfield,OH, 44903-7764","parsed":{"street":"1580 Graham Rd","city":"Mansfield","state":"OH","zip":"44903-7764"},"normalized":{"street_norm":"1580 GRAHAM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7764"},"geocode":{"latitude":40.714949122935,"longitude":-82.599087922928,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":5,"raw_value":"3550 Lindsey Rd ,Mansfield,OH, 44904-9717","parsed":{"street":"3550 Lindsey Rd","city":"Mansfield","state":"OH","zip":"44904-9717"},"normalized":{"street_norm":"3550 LINDSEY RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9717"},"geocode":{"latitude":40.660204984968,"longitude":-82.602206395763,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":6,"raw_value":"1395 Charolais Dr ,Mansfield,OH, 44903-6931","parsed":{"street":"1395 Charolais Dr","city":"Mansfield","state":"OH","zip":"44903-6931"},"normalized":{"street_norm":"1395 CHAROLAIS DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"6931"},"geocode":{"latitude":40.719927317977,"longitude":-82.629709831709,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":7,"raw_value":"2960 LEXINGTON STEAM CORNERS RD ,LEXINGTON,OH, 44904","parsed":{"street":"2960 LEXINGTON STEAM CORNERS RD","city":"LEXINGTON","state":"OH","zip":"44904"},"normalized":{"street_norm":"2960 LEXINGTON STEAM CORNERS RD","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":null},"geocode":{"latitude":40.680562399266,"longitude":-82.617624780582,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":8,"raw_value":"1524 Wittmer Rd ,Mansfield,OH, 44903-9431","parsed":{"street":"1524 Wittmer Rd","city":"Mansfield","state":"OH","zip":"44903-9431"},"normalized":{"street_norm":"1524 WITTMER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9431"},"geocode":{"latitude":40.717727955536,"longitude":-82.625076489989,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":9,"raw_value":"1492 Wittmer Rd ,Mansfield,OH, 44903-9431","parsed":{"street":"1492 Wittmer Rd","city":"Mansfield","state":"OH","zip":"44903-9431"},"normalized":{"street_norm":"1492 WITTMER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9431"},"geocode":{"latitude":40.718429039181,"longitude":-82.625282514381,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":10,"raw_value":"2550 Ellen Ave ,Mansfield,OH, 44904-1413","parsed":{"street":"2550 Ellen Ave","city":"Mansfield","state":"OH","zip":"44904-1413"},"normalized":{"street_norm":"2550 ELLEN AVE","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1413"},"geocode":{"latitude":40.693883701719,"longitude":-82.575293254752,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":11,"raw_value":"179 Delaware Ave ,Mansfield,OH, 44904-1212","parsed":{"street":"179 Delaware Ave","city":"Mansfield","state":"OH","zip":"44904-1212"},"normalized":{"street_norm":"179 DELAWARE AVE","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1212"},"geocode":{"latitude":40.67509110495,"longitude":-82.58898073473,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":12,"raw_value":"189 Frederick St ,Lexington,OH, 44904-9800","parsed":{"street":"189 Frederick St","city":"Lexington","state":"OH","zip":"44904-9800"},"normalized":{"street_norm":"189 FREDERICK ST","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":"9800"},"geocode":{"latitude":40.674084358525,"longitude":-82.583078650857,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":13,"raw_value":"196 Mohican Trl ,Mansfield,OH, 44904-1029","parsed":{"street":"196 Mohican Trl","city":"Mansfield","state":"OH","zip":"44904-1029"},"normalized":{"street_norm":"196 MOHICAN TRL","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1029"},"geocode":{"latitude":40.690010075764,"longitude":-82.591258161349,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":14,"raw_value":"290 Oxford Rd ,Mansfield,OH, 44904-1039","parsed":{"street":"290 Oxford Rd","city":"Mansfield","state":"OH","zip":"44904-1039"},"normalized":{"street_norm":"290 OXFORD RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1039"},"geocode":{"latitude":40.68795726144,"longitude":-82.595950331998,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":15,"raw_value":"26 Church St E ,Mansfield,OH, 44904-1206","parsed":{"street":"26 Church St E","city":"Mansfield","state":"OH","zip":"44904-1206"},"normalized":{"street_norm":"26 CHURCH ST E","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1206"},"geocode":{"latitude":40.67774415897,"longitude":-82.581964032482,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":16,"raw_value":"180 Hanover Rd ,Mansfield,OH, 44904-1023","parsed":{"street":"180 Hanover Rd","city":"Mansfield","state":"OH","zip":"44904-1023"},"normalized":{"street_norm":"180 HANOVER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1023"},"geocode":{"latitude":40.68462115642,"longitude":-82.590728971484,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":17,"raw_value":"100 Lakewood Dr ,Mansfield,OH, 44904-1348","parsed":{"street":"100 Lakewood Dr","city":"Mansfield","state":"OH","zip":"44904-1348"},"normalized":{"street_norm":"100 LAKEWOOD DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1348"},"geocode":{"latitude":40.676850308734,"longitude":-82.57318592211,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":18,"raw_value":"64 E Main St ,Lexington,OH, 44904-1264","parsed":{"street":"64 E Main St","city":"Lexington","state":"OH","zip":"44904-1264"},"normalized":{"street_norm":"64 E MAIN ST","city_norm":"LEXINGTON","state_norm":"OH","zip5":"44904","zip4":"1264"},"geocode":{"latitude":40.678566806509,"longitude":-82.580723683413,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":19,"raw_value":"176 Darby Dr ,Mansfield,OH, 44904-1061","parsed":{"street":"176 Darby Dr","city":"Mansfield","state":"OH","zip":"44904-1061"},"normalized":{"street_norm":"176 DARBY DR","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1061"},"geocode":{"latitude":40.687605229141,"longitude":-82.596879804907,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":20,"raw_value":"97 STATE ST ,MANSFIELD,OH, 44907","parsed":{"street":"97 STATE ST","city":"MANSFIELD","state":"OH","zip":"44907"},"normalized":{"street_norm":"97 STATE ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44907","zip4":null},"geocode":{"latitude":40.744012382624,"longitude":-82.513814989927,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":21,"raw_value":"171 Hanover Rd ,Mansfield,OH, 44904-1022","parsed":{"street":"171 Hanover Rd","city":"Mansfield","state":"OH","zip":"44904-1022"},"normalized":{"street_norm":"171 HANOVER RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1022"},"geocode":{"latitude":40.6845193405,"longitude":-82.590525994065,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":22,"raw_value":"91 Frederick St ,Mansfield,OH, 44904-1218","parsed":{"street":"91 Frederick St","city":"Mansfield","state":"OH","zip":"44904-1218"},"normalized":{"street_norm":"91 FREDERICK ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"1218"},"geocode":{"latitude":40.676389216762,"longitude":-82.582936273462,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":23,"raw_value":"42 State St ,Mansfield,OH, 44907-1346","parsed":{"street":"42 State St","city":"Mansfield","state":"OH","zip":"44907-1346"},"normalized":{"street_norm":"42 STATE ST","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44907","zip4":"1346"},"geocode":{"latitude":40.743894061219,"longitude":-82.514955996933,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":24,"raw_value":"6362 Bunkerhill South Rd ,Butler,OH, 44822-9654","parsed":{"street":"6362 Bunkerhill South Rd","city":"Butler","state":"OH","zip":"44822-9654"},"normalized":{"street_norm":"6362 BUNKERHILL SOUTH RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9654"},"geocode":{"latitude":40.585635579965,"longitude":-82.367544643212,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":25,"raw_value":"6639 Hay Rd ,Butler,OH, 44822-9729","parsed":{"street":"6639 Hay Rd","city":"Butler","state":"OH","zip":"44822-9729"},"normalized":{"street_norm":"6639 HAY RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9729"},"geocode":{"latitude":40.577328358069,"longitude":-82.342073642544,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":26,"raw_value":"5375 Teeter Rd ,Butler,OH, 44822-9623","parsed":{"street":"5375 Teeter Rd","city":"Butler","state":"OH","zip":"44822-9623"},"normalized":{"street_norm":"5375 TEETER RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9623"},"geocode":{"latitude":40.613021928218,"longitude":-82.446560272431,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":27,"raw_value":"4257 Harris Rd ,Butler,OH, 44822-9725","parsed":{"street":"4257 Harris Rd","city":"Butler","state":"OH","zip":"44822-9725"},"normalized":{"street_norm":"4257 HARRIS RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9725"},"geocode":{"latitude":40.565280515051,"longitude":-82.369589025744,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","parsed":{"street":"6072 Possum Run Rd","city":"Bellville","state":"OH","zip":"44813-9196"},"normalized":{"street_norm":"6072 POSSUM RUN RD","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9196"},"geocode":null,"errors":[{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]},{"row_index":29,"raw_value":"4924 State Route 95 ,Bellville,OH, 44813-9151","parsed":{"street":"4924 State Route 95","city":"Bellville","state":"OH","zip":"44813-9151"},"normalized":{"street_norm":"4924 STATE ROUTE 95","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9151"},"geocode":{"latitude":40.625725068784,"longitude":-82.393252447588,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":30,"raw_value":"7719 Hill Rd ,Butler,OH, 44822-8808","parsed":{"street":"7719 Hill Rd","city":"Butler","state":"OH","zip":"44822-8808"},"normalized":{"street_norm":"7719 HILL RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8808"},"geocode":{"latitude":40.552749842081,"longitude":-82.405077241822,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":31,"raw_value":"7402 Butler North Liberty Rd ,Butler,OH, 44822-8920","parsed":{"street":"7402 Butler North Liberty Rd","city":"Butler","state":"OH","zip":"44822-8920"},"normalized":{"street_norm":"7402 BUTLER NORTH LIBERTY RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8920"},"geocode":{"latitude":40.556437732303,"longitude":-82.418562257445,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":32,"raw_value":"3711 Cole Rd ,Perrysville,OH, 44864-9659","parsed":{"street":"3711 Cole Rd","city":"Perrysville","state":"OH","zip":"44864-9659"},"normalized":{"street_norm":"3711 COLE RD","city_norm":"PERRYSVILLE","state_norm":"OH","zip5":"44864","zip4":"9659"},"geocode":{"latitude":40.624238984337,"longitude":-82.375498464701,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":33,"raw_value":"7429 Divelbiss Rd ,Butler,OH, 44822-9715","parsed":{"street":"7429 Divelbiss Rd","city":"Butler","state":"OH","zip":"44822-9715"},"normalized":{"street_norm":"7429 DIVELBISS RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9715"},"geocode":{"latitude":40.557919445779,"longitude":-82.449890659824,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":34,"raw_value":"3695 Statler Rd ,Butler,OH, 44822-9611","parsed":{"street":"3695 Statler Rd","city":"Butler","state":"OH","zip":"44822-9611"},"normalized":{"street_norm":"3695 STATLER RD","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9611"},"geocode":{"latitude":40.555222860217,"longitude":-82.381846732876,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":35,"raw_value":"4892 Teeter Rd ,Bellville,OH, 44813-9165","parsed":{"street":"4892 Teeter Rd","city":"Bellville","state":"OH","zip":"44813-9165"},"normalized":{"street_norm":"4892 TEETER RD","city_norm":"BELLVILLE","state_norm":"OH","zip5":"44813","zip4":"9165"},"geocode":{"latitude":40.625005340157,"longitude":-82.444645850745,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":36,"raw_value":"54 Cleveland St ,Butler,OH, 44822-9305","parsed":{"street":"54 Cleveland St","city":"Butler","state":"OH","zip":"44822-9305"},"normalized":{"street_norm":"54 CLEVELAND ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9305"},"geocode":{"latitude":40.587063158218,"longitude":-82.423100356195,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":37,"raw_value":"175 College St ,Butler,OH, 44822-9330","parsed":{"street":"175 College St","city":"Butler","state":"OH","zip":"44822-9330"},"normalized":{"street_norm":"175 COLLEGE ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9330"},"geocode":{"latitude":40.592277961364,"longitude":-82.429089211531,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":38,"raw_value":"25 4th Ave ,Butler,OH, 44822-9759","parsed":{"street":"25 4th Ave","city":"Butler","state":"OH","zip":"44822-9759"},"normalized":{"street_norm":"25 4TH AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9759"},"geocode":{"latitude":40.587316263865,"longitude":-82.431691739446,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":39,"raw_value":"31 5th Ave ,Butler,OH, 44822-8923","parsed":{"street":"31 5th Ave","city":"Butler","state":"OH","zip":"44822-8923"},"normalized":{"street_norm":"31 5TH AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8923"},"geocode":{"latitude":40.587288261692,"longitude":-82.432919118897,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":40,"raw_value":"190 Highland Dr ,Butler,OH, 44822-9668","parsed":{"street":"190 Highland Dr","city":"Butler","state":"OH","zip":"44822-9668"},"normalized":{"street_norm":"190 HIGHLAND DR","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9668"},"geocode":{"latitude":40.592845172002,"longitude":-82.431592786434,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":41,"raw_value":"23 Drummond St ,Butler,OH, 44822-9765","parsed":{"street":"23 Drummond St","city":"Butler","state":"OH","zip":"44822-9765"},"normalized":{"street_norm":"23 DRUMMOND ST","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"9765"},"geocode":{"latitude":40.586306222151,"longitude":-82.422043763751,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":42,"raw_value":"3470 Robinson Rd ,Mansfield,OH, 44903-9181","parsed":{"street":"3470 Robinson Rd","city":"Mansfield","state":"OH","zip":"44903-9181"},"normalized":{"street_norm":"3470 ROBINSON RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9181"},"geocode":{"latitude":40.849724327971,"longitude":-82.466155232053,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":43,"raw_value":"615 Eby Rd ,Shiloh,OH, 44878-8870","parsed":{"street":"615 Eby Rd","city":"Shiloh","state":"OH","zip":"44878-8870"},"normalized":{"street_norm":"615 EBY RD","city_norm":"SHILOH","state_norm":"OH","zip5":"44878","zip4":"8870"},"geocode":{"latitude":40.87318035767,"longitude":-82.491783462698,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":44,"raw_value":"2607 State Route 603 ,Ashland,OH, 44805-9632","parsed":{"street":"2607 State Route 603","city":"Ashland","state":"OH","zip":"44805-9632"},"normalized":{"street_norm":"2607 STATE ROUTE 603","city_norm":"ASHLAND","state_norm":"OH","zip5":"44805","zip4":"9632"},"geocode":{"latitude":40.885071015179,"longitude":-82.425010972336,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":45,"raw_value":"215 Forest Ave ,Butler,OH, 44822-8824","parsed":{"street":"215 Forest Ave","city":"Butler","state":"OH","zip":"44822-8824"},"normalized":{"street_norm":"215 FOREST AVE","city_norm":"BUTLER","state_norm":"OH","zip5":"44822","zip4":"8824"},"geocode":{"latitude":40.592850815556,"longitude":-82.433080469707,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":46,"raw_value":"2958 Pavonia North Rd ,Mansfield,OH, 44903-7202","parsed":{"street":"2958 Pavonia North Rd","city":"Mansfield","state":"OH","zip":"44903-7202"},"normalized":{"street_norm":"2958 PAVONIA NORTH RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"7202"},"geocode":{"latitude":40.835641036342,"longitude":-82.439368838875,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":47,"raw_value":"2025 Pavonia West Rd ,Mansfield,OH, 44903-9481","parsed":{"street":"2025 Pavonia West Rd","city":"Mansfield","state":"OH","zip":"44903-9481"},"normalized":{"street_norm":"2025 PAVONIA WEST RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9481"},"geocode":{"latitude":40.82453196739,"longitude":-82.439530730392,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":48,"raw_value":"2333 Olivesburg Rd ,Mansfield,OH, 44903-9009","parsed":{"street":"2333 Olivesburg Rd","city":"Mansfield","state":"OH","zip":"44903-9009"},"normalized":{"street_norm":"2333 OLIVESBURG RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44903","zip4":"9009"},"geocode":{"latitude":40.818150164022,"longitude":-82.487596892295,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]},{"row_index":49,"raw_value":"4557 State Route 545 ,Ashland,OH, 44805-9644","parsed":{"street":"4557 State Route 545","city":"Ashland","state":"OH","zip":"44805-9644"},"normalized":{"street_norm":"4557 STATE ROUTE 545","city_norm":"ASHLAND","state_norm":"OH","zip5":"44805","zip4":"9644"},"geocode":{"latitude":40.883227327515,"longitude":-82.429412625095,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]}],"errors":[{"row_index":28,"raw_value":"6072 Possum Run Rd ,Bellville,OH, 44813-9196","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]}
+{
+  "total": 50,
+  "succeeded": 49,
+  "failed": 1,
+  "results": [ "… 50 AddressResult objects, one per data row, in file order — elided …" ],
+  "errors": [ "… 1 ProcessingError — elided …" ]
+}
 ```
 
-Forty-nine of the fifty records geocoded. Row 28 — `6072 Possum Run Rd ,Bellville,OH, 44813-9196` — parsed, validated, and normalized cleanly but no provider could place it, so it appears in `errors` with `geocoding_no_match` while the request still returns `200`.
+Measured aggregate for that run, which is everything the example was there to demonstrate:
+
+| Field | Value |
+|-------|-------|
+| `total` | 50 — one per data row, matching the dataset's 50 records |
+| `succeeded` | 49 |
+| `failed` | 1 |
+| `results` length | 50, in file order, `row_index` 0 through 49 |
+| `errors` length | 1 |
+| Distinct `provider` values in `results` | `census` for the 49 matches, `null` for the one failure |
+| Response size | 21362 bytes |
+| Elapsed | 7.4 s, about 147 ms per address |
+
+The single failure is **row 28**, whose `error_type` is `geocoding_no_match` at `stage` `geocoding` with the message `No provider matched the address. Providers attempted: census.` It parsed, validated, and normalized cleanly — Census simply has no match for that rural address — so it appears in `errors` while the request still returns `200`, which is the [200-with-domain-error convention](#why-a-rejected-address-still-returns-200) working as designed. Its raw value is line 30 of `geoaddress-50-csv.csv` if you want to reproduce it.
+
+For the exact per-item `AddressResult` shape, see the [single-address](#post-apiaddress) and [batch](#post-apiaddresses) examples above, which show it in full on two records. Every item in `results` here has that same shape.
+
+*Source: response captured from a running service on Node.js 24.19.0 against `geoaddress-50-csv.csv` (SHA256 `567f4fcdad09066b8a0ebc43b3082fa938edb1427fe82e8269b5c45574e4f92a`); `GEOCODING_PROVIDER=census`.*
 
 ### `GET /health`
 
@@ -491,9 +622,16 @@ curl -s -i http://localhost:8000/health
 HTTP/1.1 200 OK
 Content-Type: application/json
 Content-Length: 15
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+Date: Thu, 06 Aug 2026 18:55:33 GMT
+Connection: keep-alive
+Keep-Alive: timeout=5
 
 {"status":"ok"}
 ```
+
+Every response carries the same four headers this one does; see [Response headers](#response-headers) for why `Cache-Control` and `X-Content-Type-Options` are on a liveness probe as well as on a result.
 
 ### `GET /ready`
 
@@ -501,7 +639,7 @@ Content-Length: 15
 - **Request `Content-Type`**: not applicable
 - **Request schema**: none
 - **Success response**: `200` with `{"status":"ready","provider":"<one of the five accepted values>","dataset_records":<count>}`
-- **Error responses**: `500` with `{"status":"not_ready", ...}` when `GEOCODING_PROVIDER` is unset, blank, or unrecognized; when the dataset cannot be read; or when no provider in the resolved chain is usable — meaning it lacks the credentials it needs **or** its endpoint host cannot be resolved
+- **Error responses**: `500` with `{"status":"not_ready", ...}` when `GEOCODING_PROVIDER` is unset, blank, or unrecognized; when the dataset cannot be read; or when no provider in the resolved chain has the credentials it needs
 
 Captured with `GEOCODING_PROVIDER=census`:
 
@@ -537,24 +675,19 @@ Not ready, captured with `GEOCODING_PROVIDER=Census` — right word, wrong case.
 {"status":"ready","provider":"fallback","dataset_records":50}
 ```
 
-Not ready with valid configuration but no route to any provider — the case a configuration check cannot catch. Each link is reported with its own reason:
-
-```json
-{"status":"not_ready","provider":"fallback","dataset_records":50,"message":"No provider in the resolved chain is usable. census: endpoint_unreachable; nominatim: endpoint_unreachable; google: missing_credential."}
-```
-
-**This probe does real I/O, so it can be cancelled.** A client that gives up mid-check gets nothing written to it — there is no socket left to write to. An expired deadline reports the same domain outcome the processing endpoints report: `500` with `{"status":"not_ready", ... ,"message":"Processing exceeded the 30000 ms request deadline."}`.
+**This probe reads the dataset, so it can be cancelled.** A client that gives up mid-check gets nothing written to it — there is no socket left to write to. An expired deadline reports the same domain outcome the processing endpoints report: `500` with `{"status":"not_ready", ... ,"message":"Processing exceeded the 30000 ms request deadline."}`.
 
 **What `/ready` does not tell you.** It is worth being precise about the limits of a `"status":"ready"`, because the checks are deliberately shallow and a green readiness probe is not a promise that geocoding works:
 
 | Not checked | Consequence |
 |-------------|-------------|
 | Whether a credential is **valid** | Only presence is tested. A `GOOGLE_MAPS_API_KEY` that is expired, revoked, or simply wrong still reports ready, and the failure surfaces per address as `geocoding_error` on the first real request. Validating it would mean spending a metered call on every probe. |
-| Whether a provider returns **results** | Reachability proves a route to the host, not that the upstream will match an address. A provider that is up but answering errors reports ready. |
+| Whether a provider is **reachable** | Nothing upstream is contacted. An instance with complete configuration and no egress route reports ready and then answers every address with `geocoding_error`. A probe cannot tell you this without either spending metered quota on a real geocoding call or inventing an address to send, so it does not try — watch for `geocoding_error` on real traffic instead, and read [Reading a `geocoding_error`](#troubleshooting) for how to tell a network failure from a credential one. |
+| Whether a provider returns **results** | A configured provider is not one that will match a given address. Coverage differs per provider, so a `geocoding_no_match` is expected on some addresses whatever the probe says. |
 | Whether the **dataset parses** | Readability and row count are checked; the rows are tokenized, but the addresses in them are not put through the pipeline. |
 | Anything about **other instances** | Every answer is about the process that served it. The Nominatim request spacing in particular is per-instance, so a ready instance says nothing about the rate the endpoint sees from the deployment as a whole. |
 
-Readiness is therefore a configuration-and-connectivity gate, which is the right scope for taking an instance out of rotation. It is not a synthetic transaction, and it should not be read as one.
+Readiness is therefore a configuration gate, which is the right scope for taking an instance out of rotation before it has served anything. It is not a synthetic transaction, and it should not be read as one.
 
 ### Wire schemas
 
@@ -574,8 +707,8 @@ Response keys are snake_case. They are the specification's own key names and are
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `latitude` | number | Decimal degrees north of the equator. Always finite — a provider result with unusable coordinates is rejected rather than passed through |
-| `longitude` | number | Decimal degrees east of the prime meridian. Always finite |
+| `latitude` | number | Decimal degrees north of the equator, always finite and within `-90` to `90` inclusive. A provider result outside that range, or one that is not a finite number, is rejected as a malformed payload rather than passed through — `999` is a number but not a place |
+| `longitude` | number | Decimal degrees east of the prime meridian, always finite and within `-180` to `180` inclusive, validated the same way |
 | `provider` | string | `census`, `nominatim`, `google`, or `smartystreets` — whichever produced the match. Required context for reading the two keys below |
 | `confidence` | number or null | Match quality from 0 through 1, or `null` when the provider publishes no signal to derive it from. **Provider-specific — not comparable across providers** |
 | `match_type` | string | `exact`, `approximate`, or `unknown`. `unknown` means the provider gave no basis for the judgement, not that the match is poor |
@@ -640,9 +773,9 @@ Seven `error_type` tokens, and only these seven. They classify what a *stage* re
 | Status | When |
 |--------|------|
 | `200` | The request was processed. Applies even when individual addresses failed — see below. |
-| `400` | The request was malformed: unparseable JSON, an empty body, a payload of the wrong shape, or a CSV without an `address` column. |
-| `413` | The request was too large: more than 1000 addresses, more than 1000 CSV data rows, or a body over 1048576 bytes. |
-| `415` | The media type was wrong: a non-JSON `Content-Type` on a JSON endpoint, a non-multipart body on `/api/upload`, a missing boundary, no file part, or a file part that is not a CSV. |
+| `400` | The request was malformed: unparseable JSON, an empty body, a payload of the wrong shape, a CSV without an `address` column, invalid RFC 4180 quoting, or a `multipart/form-data` body whose framing is not well formed — no closing delimiter, a part with no terminated header block or no `Content-Disposition`, more than one file part, or file content that is not valid UTF-8. |
+| `413` | The request was too large: more than 1000 addresses, more than 1000 CSV data rows (blank lines count). |
+| `415` | The media type was wrong: a non-JSON `Content-Type` on a JSON endpoint, a non-multipart body on `/api/upload`, a boundary parameter that is missing, duplicated, or not a legal RFC 2046 boundary token, no file part, or a file part that is not a CSV. |
 | `500` | An unexpected internal failure, or a readiness probe reporting `not_ready`. The body is a generic message; internal detail is never returned to the client. |
 
 *Source: Technical Specification §6.3.3.4.*
@@ -707,13 +840,10 @@ All four are applied by `validateAddress`, and all four must pass.
 | Batch size | 1000 addresses | `handlePostAddresses`, rejecting with `413` |
 | CSV rows | 1000 data rows | `handlePostUpload`, rejecting with `413` |
 | Request timeout | 30 seconds | Two mechanisms, one figure: `requestTimeout` bounds *receiving* the request, and a 30-second operation deadline started by `routeRequest` bounds *answering* it |
-| Header receipt | 10 seconds | `headersTimeout`, a third of the request budget, swept every second |
-| Concurrent connections | 16 sockets | `maxConnections`; sockets past the cap are closed at the transport layer |
-| Request body | 1048576 bytes | `readJsonBody` and `handlePostUpload`, rejecting with `413` while streaming |
 
-The first three are the specification's (§6.3.2.5). The last three are derived, and each derivation is stated where the value is defined in `server.js`: the byte ceiling as the 1000-item limit times a 1 KiB per-address allowance — generous, given that the entire 50-record dataset is 2250 bytes; the header timeout as a third of the request budget; and the connection cap from a measured worst-case request against the documented memory envelope, which [Resource envelope](#resource-envelope) sets out.
+**Those three are the specification's (§6.3.2.5), and they are the only limits this service imposes.** In particular there is **no request-size limit in bytes**, no header timeout of its own, and no cap on concurrent connections. That is a deliberate reading of the contract rather than an omission: the specification counts *items* and *rows*, so a request carrying 1000 addresses is within the limit however long its strings are, and a byte ceiling would refuse requests the contract permits — while a socket cap or a shorter header timeout would end a connection with an outcome none of the five documented status codes covers. Everything else at the transport level is Node's own default.
 
-**Every limit is enforced before the payload is built, not after.** That distinction is invisible when a request is within the limits and decisive when it is not, because a limit checked after the fact has already paid the cost it exists to prevent. Four places enforce a bound early, and each one changes what an over-limit request costs rather than what it returns:
+**Both count-based limits are enforced before the payload is built, not after.** That distinction is invisible when a request is within the limits and decisive when it is not, because a limit checked after the fact has already paid the cost it exists to prevent. Four places enforce a bound early, and each one changes what an over-limit request costs rather than what it returns:
 
 | Over-limit input | Refused at | Rather than |
 |------------------|-----------|-------------|
@@ -722,29 +852,27 @@ The first three are the specification's (§6.3.2.5). The last three are derived,
 | A CSV with more than 1000 data rows | the row that crosses the bound | after tokenizing the whole file |
 | An address with more than four comma-separated components | the fourth comma | after splitting on every comma |
 
-Measured, refusing the same hostile payloads against the previous build and this one:
+Measured against hostile payloads on Node 22, one fresh server process per payload, with peak heap reported as the rise above a collected baseline:
 
-| Payload | Before | After |
-|---------|--------|-------|
-| CSV upload of ~340000 rows | `413` in 99 ms, 78.1 MiB peak heap | `413` in 6 ms, **1.5 MiB** |
-| CSV upload of 400000 blank lines | `200` in 84 ms, 81.2 MiB peak heap | `200` in 18 ms, **1.1 MiB** |
-| JSON batch of 69000 distinct addresses (0.92 MiB) | `413` in 22 ms, 5.9 MiB peak heap | `413` in 19 ms, **2.4 MiB** |
+| Payload | Outcome | Peak heap |
+|---------|---------|-----------|
+| CSV upload of ~340000 rows (0.97 MiB) | `413` in 18 ms — `Uploaded CSV contains more than 1000 data rows, which exceeds the limit of 1000.` | **1.69 MiB** |
+| CSV upload of 400000 blank lines (0.76 MiB) | `413` in 13 ms — the same message: blank rows are counted *before* they are elided, so padding cannot walk past the ceiling | **1.44 MiB** |
+| JSON batch of 69000 addresses (2.17 MiB) | `413` in 16 ms — `Request body exceeds the limit of 1000 addresses.` | **0.55 MiB** |
 
-The CSV figures are the ones that matter for sizing: 78 MiB for a single 1 MiB upload, multiplied by the connection cap, would have exceeded the whole memory envelope on its own. The new peaks do not scale with the payload's item count at all.
+The last row is the one that shows the shape of the contract: a body of 2.17 MiB is read without complaint, because size is not a limit here, and is refused on the item count that *is* a limit — after 16 ms and under 1 MiB of heap, because the count is reached while the bytes stream rather than after they have become objects. The middle row is the one worth reading twice: 400000 blank lines are 400000 rows for the purposes of the ceiling even though none of them carries an address, because a bound applied after elision could be walked past with padding. None of the three peaks scales with the payload's row or item count.
+
+**The middle row changed status, not just cost.** A file of 400000 blank lines used to be answered `200`, because the row ceiling was applied to rows that *survived* blank-row elision — and blank rows survive nothing, so 400000 of them counted as zero and sailed past a limit meant to bound the work the file demands. The ceiling is now applied to physical data rows as they are read, before elision, so the file is refused as what it is: 400000 rows against a 1000-row limit. Blank rows are still elided from the *results* of a file that is within the limit, so a trailing newline is as harmless as it ever was.
+Source: `server.js` `parseCsv`
 
 Two consequences of enforcing early that are worth knowing as a client:
 
 - **The separator count is a pre-filter, not the limit.** It refuses a body that could not possibly be a batch within the limit, and its message says so — `Request body exceeds the limit of 1000 addresses.` A payload that is over the limit but small enough to hold reaches the exact check instead and gets the precise count: `Batch contains 1001 addresses, which exceeds the limit of 1000.` Both are `413`.
-- **An over-limit body is still read to the end before the refusal is sent.** That is deliberate: answering mid-upload makes the runtime tear the connection down while the client is still writing, and the client then sees a reset instead of the `413` it was sent. Reading to the end costs no memory — the bytes are counted and dropped — and lets the status arrive.
+- **An over-limit body is still read to the end before the refusal is sent.** That is deliberate: answering mid-upload makes the runtime tear the connection down while the client is still writing, and the client then sees a reset instead of the `413` it was sent. Reading to the end costs no memory — each chunk is dropped as it arrives — and lets the status arrive. The drain ends when the body ends, or when the 30-second `requestTimeout` does.
 
 **Why the request timeout takes two mechanisms.** Node's `requestTimeout` bounds only the time allowed to *receive* a complete request from the client; it protects against a slow or stalled uploader. It does not bound how long a handler then runs. On its own it would therefore leave the documented 30-second limit unenforced for the part of a request that actually takes time — a handler walking the provider chain could run far longer while `requestTimeout` sat satisfied, having received the request promptly. So a separate operation deadline, built from the same 30-second figure, is started at dispatch and threaded through every provider call, retry wait, and batch iteration. What a caller experiences is one limit; delivering it needs both halves. See [Performance Characteristics](#performance-characteristics) for what happens when the deadline is reached.
 
-**Why two more settings come with it.** `requestTimeout` alone is not the whole story at the connection level either, and Node's defaults for its two companions are wrong for a 30-second contract:
-
-- **`headersTimeout` defaults to 60000 ms** — twice the documented request timeout. A client that connects and dribbles headers would hold a socket for a minute. It is set to 10000 ms, a third of the budget, which leaves the remaining two thirds for the body and guarantees the header phase alone can never consume the whole limit. Measured: a client sending a partial header block is answered `408 Request Timeout` and closed at 10.0–11.0 s.
-- **`connectionsCheckingInterval` defaults to 30000 ms** — and it is the sweep that *enforces* both timeouts, so a 10-second header limit could be applied up to 30 seconds late, making it nominal. It is set to 1000 ms, which bounds the enforcement error to a tenth of the smaller timeout.
-
-All three, plus the connection cap, are passed when the server is constructed rather than assigned afterwards. That is required rather than stylistic: `connectionsCheckingInterval` is read once at construction and assigning it to a live server has no effect.
+`requestTimeout` is the one transport setting `startServer` passes; every other connection-level setting is left at Node's default, so no limit this documentation does not state is in force.
 Source: `server.js` `startServer`
 
 ```bash
@@ -840,7 +968,7 @@ The street now begins with a quote character and the ZIP ends with one, so the Z
 
 ## Code Walkthrough
 
-The whole service is [`server.js`](server.js): 24 functions, each carrying a JSDoc block, plus six `@typedef` blocks that state the wire contract once and reference it everywhere. The rendered reference lives at [`docs/api/module-server.html`](docs/api/module-server.html) after `npm run docs`, and the annotated source with its inline comments at [`docs/api/server.js.html`](docs/api/server.js.html).
+The whole service is [`server.js`](server.js): **24 exported functions plus 21 private helpers**, each of the 45 carrying a JSDoc block, plus six `@typedef` blocks and one `@callback` that state the wire and callback contracts once and reference them everywhere. The 24 are the public API — they are what `module.exports` exposes and what the generated reference documents; the 19 are marked `@private` and exist so behavior several public functions share is written once. The rendered reference lives at [`docs/api/module-server.html`](docs/api/module-server.html) after `npm run docs`, and the annotated source with its inline comments at [`docs/api/server.js.html`](docs/api/server.js.html).
 
 Inline `//` comments in the file explain **why**, not what. Nine behaviors carry one, chosen because each is a place a reader would otherwise guess wrongly: the RFC 4180 quote handling, the CRLF stripping, the post-split trim, the ZIP+4 split, the case folding, the provider ordering, the retry budget, the batch rejection, and the `200`-with-domain-error convention.
 
@@ -875,15 +1003,15 @@ flowchart LR
 
 | Function | What it does |
 |----------|--------------|
-| `startServer` | Resolves and range-checks the port, creates the `node:http` server with its four connection settings — `requestTimeout` 30000 ms, `headersTimeout` 10000 ms, `connectionsCheckingInterval` 1000 ms, `maxConnections` 16 — and binds. Returns the server so a caller can inspect or close it. A port outside 0–65535 is a synchronous `RangeError`; an unbindable port is the server's `error` event. |
+| `startServer` | Resolves and range-checks the port, creates the `node:http` server with the one connection setting the specification states — `requestTimeout` 30000 ms — and binds. Returns the server so a caller can inspect or close it. A port outside 0–65535 is a synchronous `RangeError`; an unbindable port is the server's `error` event. |
 | `routeRequest` | Matches method and pathname against the five endpoints and answers `404` for anything else. Only the pathname selects a handler, so `/health?probe=1` routes normally. |
 | `sendJson` | The single writer for every response. Because there is no other, the JSON-only response contract is structural rather than conventional. Serializes once and measures the length with `Buffer.byteLength` rather than allocating a second full-size copy of a large batch response. |
-| `readJsonBody` | Checks the media type before buffering a byte, then enforces two limits while streaming — bytes, and the structural-separator count that bounds item cardinality — before parsing. Throws with a `status` property so the handler can map it to `415`, `413`, or `400`. A refused body is drained to its end first, so the `413` is readable rather than lost to a connection reset. |
+| `readJsonBody` | Checks the media type before buffering a byte, then counts structural separators while streaming so an over-limit batch is refused before `JSON.parse` builds it. Throws with a `status` property so the handler can map it to `415`, `413`, or `400`. A refused body is drained to its end first, so the `413` is readable rather than lost to a connection reset. |
 | `parseMultipartCsv` | Finds the boundary, skips non-file parts, and requires the first file part to be a CSV. Locates the part by scanning the raw buffer with `Buffer.indexOf` rather than decoding and splitting the whole body — the delimiter and part headers are ASCII, so a byte scan cannot cut a multi-byte UTF-8 sequence — then decodes only the located part's bytes as UTF-8. |
 
 Two details worth knowing. `startServer` treats an empty `PORT` as unset, because `.env.example` ships `PORT=` blank and `Number('')` is `0`, which would bind an arbitrary free port. And the rejected-promise handler lives in the `createServer` callback rather than inside the router, so an unexpected throw becomes a generic `500` instead of an unhandled rejection that kills the process.
 
-*Source: [`server.js` L1408-L1853](server.js), Group 1; Technical Specification §6.3.2.2, §6.3.2.5, §8.1.2.3. Rendered reference: [`docs/api/module-server.html#~startServer`](docs/api/module-server.html#~startServer) when reading this file in the repository, or [`module-server.html#~startServer`](module-server.html#~startServer) when reading it as the generated home page.*
+*Source: [`server.js` L1323-L2098](server.js), Group 1; Technical Specification §6.3.2.2, §6.3.2.5, §8.1.2.3. Rendered reference: [`docs/api/module-server.html#~startServer`](docs/api/module-server.html#~startServer) when reading this file in the repository, or [`module-server.html#~startServer`](module-server.html#~startServer) when reading it as the generated home page.*
 
 ### Group 2 — Route handlers
 
@@ -897,13 +1025,13 @@ Two details worth knowing. `startServer` treats an empty `PORT` as unset, becaus
 
 The three POST handlers share a shape: read the body, reject a malformed or oversize request with the mapped status, run each address through `processAddress`, then answer `200`. Batch and upload iterate **sequentially** rather than with `Promise.all` — the providers are rate limited, and a parallel fan-out over 1000 addresses would be throttled or blocked upstream.
 
-The two probes are deliberately different. `handleGetHealth` touches nothing, because a liveness probe that fails on an upstream outage would have the orchestrator restart a healthy process — which cannot fix the upstream and drops in-flight work. `handleGetReady` checks what the service actually depends on: that `GEOCODING_PROVIDER` names one of the five accepted values, that the dataset is readable, and that at least one provider in the resolved chain both has its credentials and has an endpoint host that resolves inside that provider's own timeout budget. It walks the chain in order and stops at the first usable link, so a healthy deployment pays for one name resolution.
+The two probes are deliberately different. `handleGetHealth` touches nothing, because a liveness probe that fails on an upstream outage would have the orchestrator restart a healthy process — which cannot fix the upstream and drops in-flight work. `handleGetReady` checks what the service reads: that `GEOCODING_PROVIDER` names one of the five accepted values, that the dataset is readable, and that at least one provider in the resolved chain has the credentials it needs. It walks the chain in order and stops at the first usable link, so the verdict names the provider a request would actually reach first.
 
-Reachability is tested by resolving the endpoint host, not by issuing a geocoding request. Two of the four providers are metered, so probing with a real request would spend quota on every readiness check — roughly six an hour per instance at the suggested probe period, multiplied by every instance — and it would need an address to send, which means inventing one. Resolution exercises the part of the path that actually breaks in this failure and costs the provider nothing. It is honest about its limits: a resolvable host can still refuse a credential or return errors. Readiness is a routing decision, not a guarantee.
+Every one of those checks is local — a file the service ships with, and configuration it was given. Nothing upstream is contacted, because two of the four providers are metered, so probing with a real request would spend quota on every readiness check, and it would need an address to send, which means inventing one. The cost of that choice is stated rather than hidden: a configured provider can still be unreachable from the instance, and [`GET /ready`](#api-documentation) lists exactly what the probe leaves unproven.
 
-All five handlers now take the same optional cancellation context, `handleGetReady` included. It reads the dataset and resolves a hostname, so there is real work to abandon: a client that disconnects gets nothing written, and an expired deadline gets the same reported outcome as any other endpoint.
+Four of the five handlers take the same optional cancellation context, `handleGetReady` included, because it reads the dataset and so has real work to abandon: a client that disconnects gets nothing written, and an expired deadline gets the same reported outcome as any other endpoint. `handleGetHealth` takes none, because it performs no I/O for a deadline to interrupt.
 
-*Source: [`server.js` L1861-L2373](server.js), Group 2; Technical Specification §7.2.2, §6.3.5.3. Rendered reference: [`docs/api/module-server.html#~handlePostAddress`](docs/api/module-server.html#~handlePostAddress) when reading this file in the repository, or [`module-server.html#~handlePostAddress`](module-server.html#~handlePostAddress) when reading it as the generated home page.*
+*Source: [`server.js` L2101-L2581](server.js), Group 2; Technical Specification §7.2.2, §6.3.5.3. Rendered reference: [`docs/api/module-server.html#~handlePostAddress`](docs/api/module-server.html#~handlePostAddress) when reading this file in the repository, or [`module-server.html#~handlePostAddress`](module-server.html#~handlePostAddress) when reading it as the generated home page.*
 
 ### Group 3 — Processing pipeline
 
@@ -919,18 +1047,18 @@ The division between `parseAddress` and `validateAddress` is worth stating: pars
 
 `processAddress` never throws. Every failure becomes a `ProcessingError` inside the result, which is what lets a batch report per-item outcomes instead of aborting on the first bad row. The first three stages short-circuit; geocoding does not, because its failure still leaves a useful normalized address behind.
 
-*Source: [`server.js` L2381-L2804](server.js), Group 3; Technical Specification §6.3.3.2. Rendered reference: [`docs/api/module-server.html#~parseAddress`](docs/api/module-server.html#~parseAddress) when reading this file in the repository, or [`module-server.html#~parseAddress`](module-server.html#~parseAddress) when reading it as the generated home page.*
+*Source: [`server.js` L2584-L3017](server.js), Group 3; Technical Specification §6.3.3.2. Rendered reference: [`docs/api/module-server.html#~parseAddress`](docs/api/module-server.html#~parseAddress) when reading this file in the repository, or [`module-server.html#~parseAddress`](module-server.html#~parseAddress) when reading it as the generated home page.*
 
 ### Group 4 — CSV handling
 
 | Function | What it does |
 |----------|--------------|
 | `readAddresses` | Reads the dataset from disk, locates the `address` column, and returns one raw value per data row. Used by the readiness probe to prove the dataset is reachable. Takes an optional abort signal, forwarded to the read itself, and lets an `AbortError` through unwrapped so a cancellation is never misreported as an unreadable file. |
-| `parseCsv` | An RFC 4180 tokenizer: quoted fields may hold commas, terminators, and doubled quotes; CRLF and LF both end a row; a row that is a single empty field is dropped **as it is produced**, so a trailing terminator creates no phantom record and a file of blank lines allocates nothing. Takes an optional row bound and stops tokenizing when a document crosses it. |
+| `parseCsv` | An RFC 4180 tokenizer: quoted fields may hold commas, terminators, and doubled quotes; CRLF and LF both end a row; a row that is a single empty field is dropped **as it is produced**, so a trailing terminator creates no phantom record and a file of blank lines accumulates nothing. Takes an optional row bound, counts **physical** data rows against it — before blank rows are dropped, so a file cannot evade the limit by consisting of rows that vanish — and stops tokenizing when a document crosses it. |
 
 `parseCsv` carries the most important comment in the file — the reproduced naive-split corruption from [Data Contract](#data-contract), written into the code at the point where a future maintainer would be tempted to replace the tokenizer with `split(',')`.
 
-*Source: [`server.js` L2812-L3088](server.js), Group 4; Technical Specification §2.1 F-001. Rendered reference: [`docs/api/module-server.html#~readAddresses`](docs/api/module-server.html#~readAddresses) when reading this file in the repository, or [`module-server.html#~readAddresses`](module-server.html#~readAddresses) when reading it as the generated home page.*
+*Source: [`server.js` L3020-L3326](server.js), Group 4; Technical Specification §2.1 F-001. Rendered reference: [`docs/api/module-server.html#~readAddresses`](docs/api/module-server.html#~readAddresses) when reading this file in the repository, or [`module-server.html#~readAddresses`](module-server.html#~readAddresses) when reading it as the generated home page.*
 
 ### Group 5 — Geocoding providers
 
@@ -938,7 +1066,7 @@ The division between `parseAddress` and `validateAddress` is worth stating: pars
 |----------|----------|------------------------|-------------------|
 | `selectProvider` | resolves `GEOCODING_PROVIDER` to a provider or the chain | `GEOCODING_PROVIDER` | not applicable |
 | `geocodeWithCensus` | US Census | none | 10 s / 1 retry |
-| `geocodeWithNominatim` | Nominatim | none (the endpoint and the identifying `User-Agent` are both module constants) | 10 s / 1 retry |
+| `geocodeWithNominatim` | Nominatim | none in this service, but **an instance you run** — the compiled-in endpoint is not a deployable target, see [Running the `nominatim` provider](#running-the-nominatim-provider) | 10 s / 1 retry |
 | `geocodeWithGoogle` | Google Maps | `GOOGLE_MAPS_API_KEY` | 5 s / 2 retries |
 | `geocodeWithSmartyStreets` | SmartyStreets | `SMARTYSTREETS_AUTH_ID` + `SMARTYSTREETS_AUTH_TOKEN` | 5 s / 2 retries |
 
@@ -949,22 +1077,22 @@ Six adapter details a reader can miss:
 - **Every provider response is strictly decoded.** Each adapter validates its own documented shape — the container, the required nested fields, and finite numeric coordinates — before it builds a result. An empty match list is a no-match; a body the adapter cannot read is an error. The distinction matters because collapsing the two reports "this address does not exist" on the strength of a response nobody understood.
 - **Every non-2xx response has its body released** before the error is thrown, because an unread body holds its connection out of the pool — which would leak sockets during exactly the provider outage that caused it.
 - **Every 2xx body is read through a byte ceiling** rather than buffered whole, so how much memory a provider's answer costs is this service's decision and not the provider's.
-- **All four adapters issue their request through one function**, which is what makes the failure classification identical rather than four near-copies that drift. A `fetch` rejection is turned into a typed, retryable error there; without that step it reached the retry loop unmarked and stopped it after one attempt, so the specified budgets were configured but never spent.
+- **All four adapters issue their request through one function**, which is what makes the failure classification identical rather than four near-copies that drift. A `fetch` rejection is turned into a typed, retryable error there; without that step a rejection would reach the retry loop unmarked and stop it after one attempt, leaving the specified budgets configured but never spent.
 - **Retrying is opt-in.** Only failures a provider documents as transient are attempted again. A rejected credential, a malformed request, or exhausted quota fails immediately, because retrying spends the request's budget, and a metered provider's quota, to reach the same answer.
 - **No provider text reaches a response body.** The Google and SmartyStreets adapters keep the request URL out of every message because it carries credentials, and upstream response text is never echoed — a failure is reported as its provider plus a stable category token. Configuration failures are the one exception: they name the variable you have to set, because that is the fix rather than a secret.
 
 The Nominatim adapter carries an additional obligation the code cannot discharge on its own; see [Provider matrix](#provider-matrix).
 
-*Source: [`server.js` L3096-L3658](server.js), Group 5; Technical Specification §6.3.2.3, §6.3.4.1, §6.3.4.2, §6.3.4.3. Rendered reference: [`docs/api/module-server.html#~selectProvider`](docs/api/module-server.html#~selectProvider) when reading this file in the repository, or [`module-server.html#~selectProvider`](module-server.html#~selectProvider) when reading it as the generated home page.*
+*Source: [`server.js` L3329-L3909](server.js), Group 5; Technical Specification §6.3.2.3, §6.3.4.1, §6.3.4.2, §6.3.4.3. Rendered reference: [`docs/api/module-server.html#~selectProvider`](docs/api/module-server.html#~selectProvider) when reading this file in the repository, or [`module-server.html#~selectProvider`](module-server.html#~selectProvider) when reading it as the generated home page.*
 
 ### Group 6 — Support
 
 | Function | What it does |
 |----------|--------------|
-| `withRetry` | Runs an operation up to `retries + 1` times. The computed interval doubles per attempt — 500 ms then 1000 ms — with each wait drawn from the lower half of its interval so a fleet does not retry in lockstep. Only a failure explicitly flagged retryable is attempted again; everything else, including a missing credential that cannot become present between attempts, stops immediately. A provider-supplied `Retry-After` replaces the computed backoff when it fits inside a minute and ends the attempt when it does not. Every wait is interruptible, so a disconnected client does not hold the run for the remaining delay. |
+| `withRetry` | Runs an operation up to `retries + 1` times. The computed interval doubles per attempt — 500 ms then 1000 ms — with each wait drawn uniformly from the lower half of its interval, so waits land in `[250, 500)` then `[500, 1000)` ms; that is equal jitter, and it keeps a fleet from retrying in lockstep. Only a failure explicitly flagged retryable is attempted again; everything else, including a missing credential that cannot become present between attempts, stops immediately. A provider-supplied `Retry-After` replaces the computed backoff when it fits inside a minute and ends the attempt when it does not. Every wait is interruptible, so a disconnected client does not hold the run for the remaining delay. |
 | `createError` | Builds the F-008 error object with its five keys in the specification's order. Pairing `error_type` with `stage` is what lets a consumer tell a data problem from an infrastructure problem without parsing message text. |
 
-*Source: [`server.js` L3665-L3808](server.js), Group 6; Technical Specification §6.3.5.1, §2.1 F-008. Rendered reference: [`docs/api/module-server.html#~withRetry`](docs/api/module-server.html#~withRetry) when reading this file in the repository, or [`module-server.html#~withRetry`](module-server.html#~withRetry) when reading it as the generated home page.*
+*Source: [`server.js` L3911-L4053](server.js), Group 6; Technical Specification §6.3.5.1, §2.1 F-008. Rendered reference: [`docs/api/module-server.html#~withRetry`](docs/api/module-server.html#~withRetry) when reading this file in the repository, or [`module-server.html#~withRetry`](module-server.html#~withRetry) when reading it as the generated home page.*
 
 ### Type definitions
 
@@ -992,7 +1120,7 @@ Five options, all read from the process environment, all documented with empty v
 
 **`GEOCODING_PROVIDER` is required and is not defaulted.** The specification enumerates `fallback` as a valid value but names no default, and auto-populating one would silently commit a deployment to a particular set of upstream endpoints — deciding for the operator which services get contacted and whose quota gets spent. `selectProvider` therefore rejects an unset or blank value with a non-retryable `geocoding_error`, and `/ready` answers 500 with `"provider":null`. `PORT` is the only variable in the table with a default, and it has one only because the specification states the local development target as `localhost:8000`.
 
-**No provider endpoint is configurable, and none of the four is a variable.** All four upstream URLs — Census, Nominatim, Google, and SmartyStreets — are module constants in `server.js`, as is Nominatim's identifying `User-Agent`. The specification's provider configuration names exactly four environment variables, all of them credentials, and no endpoint override; introducing one would invent a configuration key the interface never names. An endpoint is a property of the provider, not a setting of this service. What that means in practice for Nominatim, whose usage policy asks a geocoding-primary application to run its own instance, is set out under [Running the nominatim provider](#running-the-nominatim-provider).
+**No provider endpoint is configurable, and none of the four is a variable.** All four upstream URLs — Census, Nominatim, Google, and SmartyStreets — are module constants in `server.js`, as is Nominatim's identifying `User-Agent`. The specification's provider configuration names exactly four environment variables, all of them credentials, and no endpoint override; introducing one would invent a configuration key the interface never names. An endpoint is a property of the provider, not a setting of this service. A fixed endpoint is only as fixed as its redirect behaviour, so provider requests also refuse to follow a `3xx` — see [Runtime endpoints called](#runtime-endpoints-called) for why that matters. What that means in practice for Nominatim, whose usage policy asks a geocoding-primary application to run its own instance, is set out under [Running the nominatim provider](#running-the-nominatim-provider).
 
 **An unrecognized value is never echoed back.** `selectProvider` names the five accepted values in its message and does not repeat what it rejected, and `/ready` reports `"provider":"invalid"` rather than the text. Both surfaces are readable by anyone who can reach the service, and the commonest way an unrecognized value arrives is a credential pasted into the wrong variable.
 
@@ -1003,13 +1131,76 @@ Five options, all read from the process environment, all documented with empty v
 | Provider | Configuration required | Timeout | Retries | Cost | Notes |
 |----------|------------------------|---------|---------|------|-------|
 | `census` | none | 10 s | 1 | free | US Census geocoder. Leads the fallback chain. Covers US addresses only. Publishes no match-quality signal. |
-| `nominatim` | none | 10 s | 1 | free | Public OpenStreetMap instance, sent an identifying `User-Agent` and spaced at one request per second. Carries operator obligations — see below. Publishes no match-quality signal usable as confidence. |
+| `nominatim` | none in this service, but **an instance you run** | 10 s | 1 | free | The compiled-in endpoint is the public OpenStreetMap instance, which the usage policy does **not** permit a geocoding service such as this one to use — see [Running the `nominatim` provider](#running-the-nominatim-provider) before selecting it. Sent an identifying `User-Agent` and spaced at one request per second. Publishes no match-quality signal usable as confidence. |
 | `google` | `GOOGLE_MAPS_API_KEY` | 5 s | 2 | metered | Enable the Geocoding API for the project in the Google Cloud console. Requests count against project quota. |
 | `smartystreets` | `SMARTYSTREETS_AUTH_ID` + `SMARTYSTREETS_AUTH_TOKEN` | 5 s | 2 | metered | Both credentials are issued together as a key pair and both must be set. |
 
 *Source: Technical Specification §6.3.4.1 (provider matrix), §6.3.5.1 (retry configuration); OSMF Nominatim Usage Policy.*
 
-The retry budgets differ for a reason. Census and Nominatim are free but slower, so one extra attempt against a 10-second timeout is a cheap way to ride out a hiccup. Google and SmartyStreets are fast but metered, so a shorter 5-second timeout with two retries spends a comparable wall-clock budget in smaller, more responsive units.
+The retry budgets differ for a reason. Census and Nominatim carry no per-request charge but are slower, so one extra attempt against a 10-second timeout is a cheap way to ride out a hiccup. Google and SmartyStreets are fast but charge per request, so a shorter 5-second timeout with two retries spends a comparable wall-clock budget in smaller, more responsive units. Carrying no charge is not the same as being unrestricted: Nominatim's usage policy still caps a client at one request per second.
+
+<a id="how-many-upstream-calls-one-address-costs"></a>
+
+#### How many upstream calls one address costs
+
+One address is **not** one upstream call. The count depends on the configured provider and on how many attempts fail, and the ceiling is worth knowing before pointing traffic at a metered provider or reasoning about who sees an address.
+
+Attempts per provider are `retries + 1`, so:
+
+| `GEOCODING_PROVIDER` | Providers contacted | Minimum calls | Maximum calls | Arithmetic |
+|----------------------|---------------------|---------------|---------------|------------|
+| `census` | Census | 1 | **2** | 1 retry → 2 attempts |
+| `nominatim` | Nominatim | 1 | **2** | 1 retry → 2 attempts |
+| `google` | Google | 1 | **3** | 2 retries → 3 attempts |
+| `smartystreets` | SmartyStreets | 1 | **3** | 2 retries → 3 attempts |
+| `fallback` | Census, then Nominatim, then Google | 1 | **7** | Census 2 + Nominatim 2 + Google 3 |
+
+*Source: `server.js` `PROVIDER_SETTINGS` and `withRetry`; Technical Specification §6.3.5.1.*
+
+Two behaviors produce the maximum, and they compose:
+
+- **Retries within a link.** A transient failure — a timeout, a connection error, a 429, a 5xx — is attempted again on that provider's own budget. A permanent failure is not; see [Which failures are retried](#which-failures-are-retried).
+- **Advancing to the next link.** With `fallback`, a link that exhausts its attempts *or* answers with no match hands the same normalized address to the next provider. So `fallback` can send one address to **three different companies**.
+
+Multiply by the batch size for the request total: a 1000-address batch with `fallback` has a ceiling of 7000 upstream calls, though in practice a healthy chain short-circuits at Census on the first attempt and issues 1000. Since there is no cache, an identical request repeats the whole thing. The 30-second deadline is what actually bounds a pathological case, at the cost of reporting the remaining addresses as deadline errors — see [The timeout interaction to know about](#the-timeout-interaction-to-know-about).
+
+<a id="privacy-and-data-sharing"></a>
+
+#### Privacy and data sharing
+
+Postal addresses and precise coordinates are location data about identifiable premises. This section states exactly what leaves the process, where it goes, and what this service can and cannot promise about it.
+
+**What the service itself retains: nothing.** There is no database, no cache, no session, no queue, and no application log sink — no `console` call, no stdout or stderr write, no telemetry. A request's data lives in process memory for the duration of that request and is gone when it returns. That is a real property, verifiable in `server.js`, and it is also the *limit* of what this service can promise, because the interesting disclosure is outbound.
+
+**What is sent upstream, field by field.** Only the normalized address is sent — never the raw request body, never the whole batch, and nothing that identifies the caller:
+
+| Sent to the provider | Source field | Notes |
+|----------------------|--------------|-------|
+| Street | `street_norm` | Upper-cased, whitespace-collapsed |
+| City | `city_norm` | Upper-cased |
+| State | `state_norm` | Two-letter code |
+| ZIP | `zip5` | Five digits only — **`zip4` is never sent**, because the add-on identifies a delivery segment rather than a coordinate |
+
+The four fields are assembled into a single-line query string. No IP address, header, cookie, or identifier of yours is forwarded; the provider sees a request from your deployment's egress address, not from your caller.
+
+**Which providers may receive it.** Whichever the resolved chain reaches — see [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs). With `fallback`, one address may be disclosed to the **US Census Bureau, the OpenStreetMap Foundation's public Nominatim service, and Google** in that order. With a single named provider, only that provider.
+
+**What happens to it there is governed by their terms, not by this service.** This is the part that process-level non-retention does not cover, and it is not a small caveat:
+
+| Provider | Who operates it | Retention governed by |
+|----------|-----------------|-----------------------|
+| `census` | US Census Bureau (US federal government) | Its own published terms and applicable federal records policy |
+| `nominatim` | OpenStreetMap Foundation, public shared instance | The OSMF Nominatim Usage Policy, which **explicitly warns against submitting personal or confidential material to the public service.** See [Running the `nominatim` provider](#running-the-nominatim-provider) — this is one of the reasons that provider is not deployable here as configured. |
+| `google` | Google | The Google Maps Platform terms of service |
+| `smartystreets` | Smarty | The Smarty terms of service |
+
+Assume every provider logs the queries it receives. Read the terms of whichever you enable, and if the addresses you process are personal data under a regime such as the GDPR or a US state privacy law, then selecting a provider is a processor decision with the obligations that follow — a contractual basis, a lawful basis for the transfer, and a record of it. This service cannot make that decision for you, which is why `GEOCODING_PROVIDER` has no default.
+
+**What the request path itself exposes.** All five endpoints are unauthenticated by design ([Limitations](#limitations-and-out-of-scope)), so anyone who can reach the service can submit addresses and read geocodes, and can spend your metered quota doing it. Put an authenticating proxy in front; the requirements are in [Managed platform](#managed-platform). Responses carry `Cache-Control: no-store` so intermediaries do not retain them ([Response headers](#response-headers)), and provider credentials travel in headers rather than URLs so they do not land in access logs — but a proxy that logs request URLs will still log the addresses in a query string it adds, and one that logs `Authorization` will log the SmartyStreets credential. Configure redaction accordingly.
+
+**What this repository publishes.** Deliberately little: the four sample addresses this document cites are already in `geoaddress-50-csv.csv`, and the four worked examples show five coordinates between them. The full geocoded dataset is **not** printed here, and [`POST /api/upload`](#post-apiupload) explains why.
+
+*Source: `server.js` `geocodeAddress` (query construction, `REQUIRED_QUERY_FIELDS`), `sendJson` (response headers), full-source scan for persistence and log sinks; OSMF Nominatim Usage Policy; Technical Specification §1.3.2 (excluded capabilities).*
 
 #### Which failures are retried
 
@@ -1035,9 +1226,11 @@ Retrying is opt-in: a failure is attempted again only when the provider document
 
 **A timeout and a broken connection are told apart from the request ending.** Both arrive as an aborted `fetch`, and the abort carries no indication of which signal fired — the per-attempt timeout and the request deadline are composed into one signal precisely so that either can release the connection. The operation signal is therefore consulted directly: if it has fired, the failure is the request ending and is terminal; if it has not, the abort was this attempt's own timeout and is retryable. That distinction is what makes the retry budgets above real rather than nominal, and it is also why a timeout during the body read is reported as `timeout` rather than as `malformed_payload` — the two have opposite remedies.
 
-**When `Retry-After` is not honored.** A provider can ask for a delay longer than this request has left. Waiting it out would spend the remaining budget and still fail, while ignoring it and retrying after 500 ms would hit a provider that has just said to stop. So a requested delay above one minute ends the attempt immediately with the `429` or `503` intact. Measured: `Retry-After: 1` produces a second attempt about 1000 ms later; `Retry-After: 300` fails in 2 ms with no second attempt at all.
+**When `Retry-After` is not honored.** A provider can ask for a delay longer than any request here could survive. Waiting it out would spend the remaining budget and still fail, while ignoring it and retrying after 500 ms would hit a provider that has just said to stop. So a requested delay **above one minute** — twice the whole request budget — ends the attempt immediately with the `429` or `503` intact. Measured: `Retry-After: 1` produces a second attempt 1002–1014 ms later; `Retry-After: 300` fails after a single attempt in under a millisecond.
 
-**The computed backoff carries jitter; a server-directed delay does not.** The interval doubles per attempt — 500 ms then 1000 ms — and each wait is drawn uniformly from the lower half of its interval, so the mean spacing is preserved while no two instances retry in lockstep. Without it a fleet retrying on an identical schedule reconverges on a recovering provider in a thundering herd, turning one transient failure into a sustained one. Measured across six runs, the first-retry gap fell at 295, 400, 428, 439, 463 and 504 ms rather than at exactly 500 every time. A `Retry-After` is left exactly as asked, because a provider that named an instant should not have its callers scattered around it.
+**A shorter delay is waited out, and the deadline is what interrupts it.** The ceiling is a fixed one minute, not a comparison against the time the request has left: the retry wrapper is handed a cancellation signal rather than a deadline. That is enough, because the wait is abortable — a `Retry-After` the request cannot in fact afford ends the moment the 30-second deadline expires (or the client disconnects), and the request then reports that outcome rather than making another attempt. Measured: a 30-second `Retry-After` under a deadline expiring at 500 ms ended at 502–512 ms, after one attempt, with the deadline error rather than a provider error.
+
+**The computed backoff carries jitter; a server-directed delay does not.** The interval doubles per attempt — 500 ms then 1000 ms — and each wait is drawn uniformly from the lower half of its interval, so the actual waits fall in `[250, 500)` ms before the second attempt and `[500, 1000)` ms before the third. Drawing from a band that moves with the interval, rather than from `[0, interval)`, is **equal jitter**: it spreads the callers without ever collapsing the delay toward zero, which is what full jitter permits. Without any jitter a fleet retrying on an identical schedule reconverges on a recovering provider in a thundering herd, turning one transient failure into a sustained one. Measured over eighteen observations, the first-retry gap ranged from 262 to 488 ms and the second from 504 to 931 ms — spread across each band rather than landing on 500 and 1000 every time, and never outside it. A `Retry-After` is left exactly as asked, because a provider that named an instant should not have its callers scattered around it.
 
 **Every provider response is read through a byte ceiling.** `response.json()` buffers whatever the provider sends, which makes the size of the allocation the upstream's choice. The body is streamed and counted instead, and cancelled at 1048576 bytes — a geocoding answer for one address is a few hundred bytes to a few kilobytes, so the ceiling is three orders of magnitude of headroom and still bounds a body that is wrong rather than large. Measured: a stub streaming 4 MiB is refused in 10 ms.
 
@@ -1045,22 +1238,32 @@ Retrying is opt-in: a failure is attempted again only when the provider document
 
 #### Running the `nominatim` provider
 
-This provider needs no configuration, which is exactly why this section is the part of the documentation most likely to be skipped and most consequential to skip. The endpoint is the public `nominatim.openstreetmap.org` instance, compiled in as a module constant, and using it carries obligations that fall on you rather than on this code.
+This provider needs no configuration, which is exactly why this section is the part of the documentation most likely to be skipped and most consequential to skip. The endpoint is the public `nominatim.openstreetmap.org` instance, compiled in as a module constant.
+
+> **The public instance is not a deployable target for this service.** The OpenStreetMap Foundation's Nominatim Usage Policy requires applications whose primary function is related to geocoding to run their own service — and geocoding is precisely this service's primary function. So `GEOCODING_PROVIDER=nominatim` is fine for a local trial and is **not** a production setting on its own: a deployment either routes that hostname to an instance it runs, as described below, or selects `census`, `google`, or `smartystreets` instead.
 
 ```bash
-GEOCODING_PROVIDER=nominatim    # nothing else to set
+GEOCODING_PROVIDER=nominatim    # local trial only; see the routing note below
 ```
 
-The OpenStreetMap Foundation's Nominatim Usage Policy governs that public service. Four of its provisions bear directly on this service:
+Four provisions of that policy bear directly on this service:
 
 | Provision | What it means here |
 |-----------|--------------------|
-| Applications whose primary function is related to geocoding **must run their own service** | This service's primary function *is* geocoding, so a deployment that uses this provider at volume is expected to stand up its own Nominatim instance. |
+| Applications whose primary function is related to geocoding **must run their own service** | This service's primary function *is* geocoding, so any deployment using this provider stands up its own Nominatim instance. This is not a volume threshold to grow into — it applies to the service as shipped. |
 | Limits apply **per application**, as "the sum of traffic by all your users" | A per-process rate limit cannot deliver compliance for a deployment. Two instances each honoring one request per second issue two per second between them. |
 | Results **must be cached** on the requesting side, and repeated identical queries may be treated as faulty | This service has no cache. Every request re-runs the pipeline, so two identical requests produce two upstream calls. |
 | An application must be able to **switch endpoints on request** | This service reads no endpoint override, so switching is a network-layer operation rather than a configuration change. |
 
-**How to route to your own instance.** Because the endpoint is a constant, redirect it outside the process: a private DNS record for `nominatim.openstreetmap.org` pointing at your instance, an egress proxy, or a service-mesh route. All three are standard deployment mechanisms and none requires this service to read a configuration key the specification never names. If routing at the network layer is not available to you, select `census`, `google`, or `smartystreets` instead — `census` is free, needs no credential, and covers the same US addresses.
+**The conclusion these four provisions add up to: do not deploy this service with `GEOCODING_PROVIDER=nominatim` or `GEOCODING_PROVIDER=fallback` against the public instance.** Not "prefer not to" — the first two provisions cannot be satisfied by anything this process can do, and `fallback` reaches Nominatim automatically as the second link in the Census → Nominatim → Google chain, so selecting `fallback` opts into the same violation without naming it. Compliance would need a configurable validated endpoint, a deployment-wide throttle, and a result cache; all three sit outside the frozen contract this service implements (see [Limitations and Out of Scope](#limitations-and-out-of-scope)), so they cannot be added here. **Treat this as a release blocker for any deployment that selects either value.** Use `census` — free, no credential, same US coverage — or `google` or `smartystreets` if you need their coverage and are willing to meter them.
+
+**If you run your own Nominatim instance.** The endpoint is a compiled-in constant, so reaching your instance is a network-layer decision — but it has to be one that keeps TLS identity intact. Use an **egress proxy or service-mesh route that terminates and re-originates TLS with a certificate your client trusts**.
+
+**Do not do it with DNS.** Pointing a private `A` record for `nominatim.openstreetmap.org` at your own host does not work and should not be attempted: your instance cannot present a certificate valid for a hostname it does not control, so the connection either fails verification outright or is only made to "work" by disabling verification — which trades a policy violation for a substantially worse security posture, on the exact request that carries the address being geocoded. An earlier revision of this document recommended precisely that; it was wrong, and it has been removed.
+
+Even with a correctly proxied private endpoint, note what does *not* change: this service still has no cache and still paces per process rather than per deployment, so the caching provision and the aggregate-rate provision remain yours to satisfy in front of the service.
+
+Source: `server.js` `geocodeWithNominatim`, `PROVIDER_FALLBACK_CHAIN`.
 
 What this service does and does not do for you:
 
@@ -1129,16 +1332,16 @@ sequenceDiagram
 
 *Source: Technical Specification §6.3.4.2.*
 
-Both terminal outcomes are real and distinguishable. Captured with `GEOCODING_PROVIDER=google` and no key set — no provider answered at all:
+Both terminal outcomes are real and distinguishable. Captured with `GEOCODING_PROVIDER=google` and no key set — no provider answered at all, so the message is `geocoding_error` naming the variable to set:
 
 ```json
-{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":null,"errors":[{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","error_type":"geocoding_error","message":"Every provider failed. google: GOOGLE_MAPS_API_KEY is not configured.","stage":"geocoding"}]}
+{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":null,"errors":[{"row_index":0,"raw_value":"2763 Bell Rd ,Mansfield,OH, 44904-9759","error_type":"geocoding_error","message":"Every provider failed (google: GOOGLE_MAPS_API_KEY is not configured.).","stage":"geocoding"}]}
 ```
 
-Captured with the default chain against an address that does not exist — providers answered, none matched:
+Captured with `GEOCODING_PROVIDER=census` against an address that does not exist — the provider answered and had no match. `Providers attempted` lists whichever links the chain actually reached, so with `fallback` it would name all three:
 
 ```json
-{"row_index":0,"raw_value":"99999 Nonexistent Phantom Rd ,Mansfield,OH, 44904","parsed":{"street":"99999 Nonexistent Phantom Rd","city":"Mansfield","state":"OH","zip":"44904"},"normalized":{"street_norm":"99999 NONEXISTENT PHANTOM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":null},"geocode":null,"errors":[{"row_index":0,"raw_value":"99999 Nonexistent Phantom Rd ,Mansfield,OH, 44904","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census, nominatim, google.","stage":"geocoding"}]}
+{"row_index":0,"raw_value":"99999 Nonexistent Phantom Rd ,Mansfield,OH, 44904","parsed":{"street":"99999 Nonexistent Phantom Rd","city":"Mansfield","state":"OH","zip":"44904"},"normalized":{"street_norm":"99999 NONEXISTENT PHANTOM RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":null},"geocode":null,"errors":[{"row_index":0,"raw_value":"99999 Nonexistent Phantom Rd ,Mansfield,OH, 44904","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]}
 ```
 
 ---
@@ -1164,22 +1367,30 @@ The service is a single process with no business or persisted state. Stopping it
 
 ### Container build
 
-The image is small because the dependency footprint is: a slim Node.js 24 base, the manifest, and one source file. Nothing is compiled and nothing is fetched at build time for the runtime path.
+The image is small because the dependency footprint is: a pinned slim Node.js 24 base, the manifest, and one source file. **Nothing is installed and nothing is fetched from a package registry at build time** — the runtime has zero dependencies, so the build has no registry step to fail, to be tampered with, or to make non-reproducible.
 
 This listing is **documentation, not a file in this repository** — the requirement is for a deployment guide. Copy it into a `Dockerfile` in your own deployment pipeline if you want it:
 
 ```dockerfile
 # Documentation only - this repository intentionally ships no Dockerfile.
-FROM node:24-slim
+#
+# Pinned by version AND by digest. The version tag states the intent; the digest
+# is what actually makes the build reproducible, because a tag can be repointed
+# at new content while the digest cannot. Resolve and review the digest yourself
+# before adopting it - see "Pinning and refreshing the base image" below.
+FROM node:24.19.0-slim@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
 
 WORKDIR /usr/src/app
 
-# The manifest is copied first so a dependency layer can be cached
-# independently of source changes.
+# No install step. The service has zero runtime dependencies, so there is nothing
+# to install: `npm install --omit=dev` here would still contact the registry and
+# resolve the dev tree's metadata only to install none of it, which buys a
+# network dependency and a supply-chain surface in exchange for an empty
+# node_modules. The manifest is copied for provenance - so the running image
+# records its own name, version, and engines floor - not to be installed from.
 COPY package.json ./
-RUN npm install --omit=dev
 
-# The service itself has no runtime dependencies; these three files are all it needs.
+# These are the only files the service needs at runtime.
 COPY server.js ./
 COPY geoaddress-50-csv.csv ./
 
@@ -1192,17 +1403,38 @@ USER node
 CMD ["node", "server.js"]
 ```
 
-Build and push using the specified naming convention. The five variables are yours to set; define them first so the two commands below run as written rather than expanding to empty strings:
+#### Pinning and refreshing the base image
+
+The digest above is the multi-platform image index for `node:24.19.0-slim`, resolved from the registry and covering `linux/amd64`, `linux/arm64/v8`, and `linux/ppc64le`. **Do not copy it on trust — re-resolve it and review what you get**, both because a digest should be verified rather than inherited and because it will go stale as the base image is rebuilt for its own OS-level patches:
+
+```bash
+docker buildx imagetools inspect node:24.19.0-slim
+```
+
+Two rules for keeping it current, which pull in opposite directions and both matter:
+
+- **Never float the tag.** `node:24-slim` resolves to whatever the latest 24.x happens to be at build time, which means two builds of the same commit can ship different runtimes — including one below the [security floor](#the-runtime-version-is-a-security-control). A floating tag also silently un-pins the fix set the floor exists to guarantee.
+- **Never freeze the digest forever.** A pinned digest stops receiving base-OS patches. Refresh it on a **controlled cadence** — a scheduled review, plus an out-of-band refresh whenever a Node.js security release or a base-image CVE lands — and treat each refresh as a reviewed change: re-resolve, confirm `node --version` in the new image still meets the floor, then update the pin.
+
+Verify the floor is actually met by the image you built, rather than assuming the tag told the truth:
+
+```bash
+docker run --rm node:24.19.0-slim@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03 node --version
+# v24.19.0
+```
+
+Build and push using the specified naming convention. The six variables are yours to set; define them all first so every command below runs as written rather than expanding to empty strings:
 
 ```bash
 export REGION=us-east1
 export PROJECT_ID=your-gcp-project
 export REPOSITORY=your-artifact-registry-repo
 export IMAGE_NAME=address-geocoding-service
+export SERVICE_NAME=address-geocoding-service
 export TAG=$(git rev-parse --short HEAD)
 ```
 
-`TAG` is derived from the commit rather than typed, which is what makes the image identify what is running and a rollback name an exact build.
+`SERVICE_NAME` is the deployed service's name on the platform and `IMAGE_NAME` is the image's name in the registry. They are separate variables because the two names need not agree — the same image is often deployed as `address-geocoding-service-staging` and `address-geocoding-service` — and they are set to the same value here because that is the simple case. `TAG` is derived from the commit rather than typed, which is what makes the image identify what is running and a rollback name an exact build.
 
 ```bash
 docker build -t "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:${TAG}" .
@@ -1228,23 +1460,56 @@ gcloud run deploy "${SERVICE_NAME}" \
   --image "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:${TAG}" \
   --region us-east1 \
   --port 8000 \
-  --concurrency 16 \
   --memory 512Mi \
   --timeout 35s \
-  --set-env-vars GEOCODING_PROVIDER=fallback
+  --no-allow-unauthenticated \
+  --set-env-vars GEOCODING_PROVIDER=census
 ```
 
-**`--concurrency 16` and `--memory 512Mi` are not optional garnish.** Cloud Run's default concurrency is 80 requests per instance, and the service refuses sockets past 16 — so leaving the default would have the platform dispatch requests the process closes at the transport layer, which reads to a client as a connection reset rather than as backpressure. Matching the two numbers makes the platform queue or scale out instead. The memory figure is the envelope the connection cap was derived against; [Resource envelope](#resource-envelope) shows the measurement. `--timeout 35s` sits just above the service's own 30-second deadline so the service answers first and the platform never truncates a response it was about to send.
+**`--memory 512Mi` and `--timeout 35s` are not optional garnish.** The memory figure is the specification's envelope, and [Resource envelope](#resource-envelope) shows what a single request actually costs against it. `--timeout 35s` sits just above the service's own 30-second deadline so the service answers first and the platform never truncates a response it was about to send. Concurrency is left at the platform's own default: the service caps nothing at the socket level, so the ceiling to tune is the memory envelope rather than a number this process enforces.
+
+**`--no-allow-unauthenticated` is a requirement, not a hardening suggestion** — see [Mandatory edge controls](#mandatory-edge-controls) immediately below. The command above sets `GEOCODING_PROVIDER=census` deliberately; do not substitute `fallback` or `nominatim` without first reading [Running the `nominatim` provider](#running-the-nominatim-provider).
 
 Provider credentials belong in the platform's secret manager, referenced as environment variables. Do not bake `GOOGLE_MAPS_API_KEY` or the SmartyStreets pair into the image; an image is copied and shared far more freely than a secret should be.
 
 *Source: Technical Specification §8.1.1.1.*
+
+<a id="mandatory-edge-controls"></a>
+
+### Mandatory edge controls
+
+**These are deployment prerequisites, not recommendations. Do not expose this service to a network you do not control until every applicable row is in place.**
+
+The reason is structural rather than incidental. Authentication and rate limiting are excluded from this service's scope by its governing specification (see [Limitations and Out of Scope](#limitations-and-out-of-scope)), so **the service contains none and will never contain any** — no API key check, no per-client throttle, no per-caller budget. Every one of the five endpoints answers anyone who can reach the port. The in-process limits the service *does* have — 1000 addresses, 1000 CSV data rows, a 30-second request deadline — bound the *work* one request may ask for; they are not abuse control and cannot be pressed into that role. There is deliberately no socket cap and no body-size limit, because the specification states neither, so nothing in this process bounds how many connections a caller opens or how many bytes one request carries. Concretely, an unauthenticated caller can open connections until the memory envelope is exhausted, a single large request is amplified into a substantially larger response (see [Resource envelope](#resource-envelope)), and with the `fallback` chain one batch can issue up to 7000 upstream provider calls (see [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs)). Nothing in this codebase stands between that caller and your provider bill.
+
+The controls therefore have to live at the edge — Cloud Run, a load balancer, or the reverse proxy in [TLS termination](#tls-termination):
+
+| # | Control | Required when | Why this specific control |
+|---|---------|---------------|---------------------------|
+| 1 | **Authenticated access.** Cloud Run IAM (`--no-allow-unauthenticated`) with per-caller service accounts, or an authenticating proxy or API gateway in front. | **Always.** | Without it, every other control below is per-IP guesswork against an anonymous population. Authentication is what makes a quota attributable, a bad actor revocable, and an incident investigable. |
+| 2 | **Per-client connection and request-rate quotas** at the edge. | **Always.** | The service caps nothing at the socket level, so a single client can open as many connections as the instance's memory allows and crowd out every other caller. A per-client ceiling is what turns a shared instance into a fair one. |
+| 3 | **Body-size limit** at the edge, sized for the batches your callers actually send. | **Always.** | The service enforces no size limit of its own, so whatever the edge applies is the only one in force. Set it above the largest contract-valid request — a 1000-address batch can exceed 1 MiB — or the proxy will refuse requests the API accepts, and it refuses them with its own HTML page rather than the documented `413`. Present in the Nginx listing as `client_max_body_size 8m`. |
+| 4 | **Concurrency limit** at the platform, sized from the measured per-request memory cost. | **Always.** | The service caps nothing itself, so this is the only bound on how many requests share an instance. Derive it from the per-request heap figures in [Resource envelope](#resource-envelope); repeated here because it is a control and not only a tuning knob. |
+| 5 | **Circuit breaking / outlier ejection** at the load balancer. | **Always.** | The service has no breaker of its own. A provider outage turns every request into a full timeout-and-retry walk of the chain, and without a breaker that backlog is absorbed by your instances until the platform's concurrency limit converts it into refused or queued requests. |
+| 6 | **Restrict the Google key to the Geocoding API only**, in the Google Cloud console. | Whenever `google` is reachable — including via `fallback`. | An unrestricted key is usable against every API in the project, so a leak is not scoped to geocoding. Google's own guidance is explicit that unrestricted keys can incur charges. |
+| 7 | **Restrict the Google key by IP/CIDR** to the service's egress addresses, which requires **stable egress** — on Cloud Run, a VPC connector or Direct VPC egress with Cloud NAT. | Whenever `google` is reachable. | An IP restriction is what makes a leaked key useless to anyone else. It only holds if your egress addresses are stable, which by default on a serverless platform they are not — so the egress configuration is part of the control, not a prerequisite for it. |
+| 8 | **Provider quota caps plus budget alerts and monitoring** on the upstream account. | Whenever a **metered** provider is reachable — `google` or `smartystreets`, including via `fallback`. | This is the only control that bounds financial loss. Given the 7000-call ceiling per batch and no authentication in the service, a quota cap is the difference between a rejected request and an unbounded invoice. Alerting matters as much as the cap: Google explicitly warns that authentication is required for client access to proxy servers, and a proxy in front of a metered API is exactly what this service is. |
+
+**A note on where this leaves you if you skip row 1.** Rows 2 through 8 are still worth having, but per-IP quotas are trivially evaded and a budget alert tells you about the loss after it happens. Authenticated access is the control the others depend on; the rest are depth behind it.
+
+Source: `server.js` `MAX_BATCH_ADDRESSES`, `MAX_CSV_ROWS`, `PROVIDER_FALLBACK_CHAIN`. Response-amplification and call-ceiling figures are the measured ones in [Resource envelope](#resource-envelope) and [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs).
 
 ### TLS termination
 
 The service speaks plain HTTP and does not terminate TLS itself. Terminate it in front — the managed platform does this for you, or Nginx does when you run the container yourself:
 
 ```nginx
+# Do not advertise the proxy's version in responses or error pages. Shown here at
+# the outer level, which in a real nginx.conf means inside http{} so it covers
+# every server block. It is also valid inside server{} or location{} if you would
+# rather scope it - but scoping it means remembering to repeat it.
+server_tokens off;
+
 server {
     listen 443 ssl;
     server_name geocoding.example.com;
@@ -1252,11 +1517,15 @@ server {
     ssl_certificate     /etc/ssl/certs/geocoding.crt;
     ssl_certificate_key /etc/ssl/private/geocoding.key;
 
-    # Matched to the service's own 1048576-byte body guard. Left at nginx's
-    # default the two happen to agree, but only by coincidence, and a proxy
-    # refusal arrives as an HTML error page instead of the service's JSON.
-    # Stating it keeps the 413 the caller sees the one the API documents.
-    client_max_body_size 1m;
+    # The service enforces no body-size limit of its own, so this is the only
+    # one in force. Size it for the batches your callers actually send: a
+    # 1000-address batch is contract-valid and can exceed 1m, and a proxy
+    # refusal arrives as nginx's HTML error page rather than the service's JSON.
+    client_max_body_size 8m;
+
+    # HSTS. Add this ONLY once every route on this hostname is served over
+    # HTTPS, including redirects - see the warning below the listing.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     location / {
         proxy_pass         http://127.0.0.1:8000;
@@ -1271,9 +1540,33 @@ server {
         # Reaching the service on the loopback either works immediately or
         # is not going to; a long connect timeout only delays the failure.
         proxy_connect_timeout 10s;
+
+        # The service already sets both of these on every response it writes
+        # itself. They are repeated here to cover the responses it does NOT
+        # write: nginx's own error pages, and the protocol-level 408 Node can
+        # emit before any handler runs. `always` is required - without it
+        # add_header applies only to 2xx/3xx and skips exactly those cases.
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
     }
 }
 ```
+
+The service imposes no body-size limit of its own, so whatever `client_max_body_size` your proxy applies is the effective one — and a proxy refusal arrives as that proxy's error page rather than as this service's JSON. Set it to fit the batch sizes your callers send.
+
+Three things about that listing worth stating rather than leaving to be inferred:
+
+- **`add_header` inside `location` replaces the inherited set.** Nginx does not merge `add_header` directives across nesting levels — declaring any in `location /` discards the ones declared in `server`. The HSTS header above therefore has to be repeated inside `location /` too if you keep both blocks, or moved down into it. Verify against the proxy rather than against the service, and confirm all three headers are present:
+
+  ```bash
+  curl -i https://geocoding.example.com/health
+  ```
+
+  Use `-i` with a `GET`, not `-I`. `-I` sends a `HEAD` request, and this service routes `GET` and `POST` only — a `HEAD` is an unmatched route and answers `404` by design, which makes it a confusing thing to read a header set from even though `always` does apply the headers to it.
+- **Do not enable HSTS until HTTPS is genuinely universal for the hostname.** `max-age=31536000` instructs browsers to refuse plaintext for a year, and it is not quickly reversible. If any route on this hostname still needs to answer over HTTP, ship without HSTS first, complete the migration, then add it. Consider a short `max-age` during the transition.
+- **The two application headers are duplicated on purpose, and that duplication is the point.** `sendJson` sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` on every response the application produces (see [Response headers](#response-headers)). It cannot set them on responses that never reach the application — Node's own `requestTimeout` `408`, or an nginx error page. The proxy is the only component positioned to cover those, which is why this is a **deployment obligation and not belt-and-braces**. If a header is required by policy on 100% of responses, it has to be applied here.
+
+CSP and frame-ancestors headers are deliberately **not** in the listing. Every route this proxy fronts returns `application/json` and none is a document a browser renders, so those headers would be inert. They do become relevant for the generated HTML in `docs/api/` — but that is a separate artifact with a separate policy, and [Generating API Documentation](#generating-api-documentation) explains why it should not be served from a public origin at all.
 
 ### Health probe configuration
 
@@ -1282,11 +1575,11 @@ server {
 | Liveness | `/health` | GET | `200` | 10 s | 3 |
 | Readiness | `/ready` | GET | `200` | 10 s | 3 |
 
-Point liveness at `/health` and readiness at `/ready`, never the reverse. `/health` answers from the process alone, so it fails only when the process is genuinely unable to serve — which is the one condition a restart can fix. `/ready` answers only when the dataset is readable **and** a provider is both configured and reachable, so an instance that cannot do useful work is taken out of rotation instead of restarted in a loop.
+Point liveness at `/health` and readiness at `/ready`, never the reverse. `/health` answers from the process alone, so it fails only when the process is genuinely unable to serve — which is the one condition a restart can fix. `/ready` answers only when the dataset is readable **and** a provider is configured with the credentials it needs, so an instance that was never going to be able to work is taken out of rotation instead of restarted in a loop.
 
-`/ready` catches three distinct problems, each with its own `message`: a missing or unrecognized `GEOCODING_PROVIDER`, a provider selected without the credential it needs (`missing_credential`), and a provider whose endpoint host cannot be resolved (`endpoint_unreachable`). The third is the one a configuration check misses — an instance with a complete `.env` and no egress route answers every request with `geocoding_error`, and without this it would report itself ready and be sent live traffic.
+`/ready` catches two distinct problems, each with its own `message`: a missing or unrecognized `GEOCODING_PROVIDER`, and a provider selected without the credential it needs (`missing_credential`). What it does not catch is an instance whose configuration is complete but whose egress is blocked; that surfaces as `geocoding_error` on real traffic, so alert on the error rate rather than expecting the probe to find it. [`GET /ready`](#api-documentation) sets out the full list of what the probe leaves unproven.
 
-**Budget the readiness timeout above 25 seconds, or leave it at the default.** Each reachability probe is bounded by its own provider's timeout, so the worst case — the whole `fallback` chain with name resolution hanging — is Census 10 s plus Nominatim 10 s, inside the 30-second request deadline. Measured at 20.0 s with `GOOGLE_MAPS_API_KEY` unset, since a missing credential is decided without a probe. A probe timeout below that would report an instance unready for taking too long to say it was unready. The healthy case is 2–18 ms.
+**Any probe timeout works, including the default.** Every check is local — one 2250-byte file read and a look at the environment — so the probe answers in single-digit milliseconds and cannot hang on an upstream. Measured at 1.6–7.0 ms, the slowest being the first call on a cold process.
 
 A failing readiness probe returns `500`, not the conventional `503`: the specification's status catalogue is frozen at `200`, `400`, `413`, `415`, and `500`, and inventing a sixth code would break that contract. Configure the probe to treat any non-`200` as failure and it behaves identically.
 
@@ -1299,22 +1592,24 @@ A failing readiness probe returns `500`, not the conventional `503`: the specifi
 | Resource | Guidance |
 |----------|----------|
 | CPU | 1 vCPU per instance. Work is I/O-bound on provider calls; a second core buys little. |
-| Memory | **512 MiB.** Not a round guess — the figure the connection cap was derived against, with the arithmetic below. |
-| Concurrency | **16 requests per instance**, capped in-process by `maxConnections` and matched by `--concurrency 16` on the platform. Batch and upload requests process sequentially *inside* one request, so throughput scales by adding instances rather than by raising per-instance concurrency. **If you run the `nominatim` provider, read this together with [Running the `nominatim` provider](#running-the-nominatim-provider)**: the request spacing is per-instance, while the usage policy limit is per-application, so adding instances multiplies the rate the endpoint sees. |
+| Memory | **512 MiB**, the specification's figure. What one request costs against it is measured below. |
+| Concurrency | Left to the platform. The service caps nothing at the socket level, so per-instance concurrency is bounded by the memory envelope rather than by a number this process enforces — size it from the per-request cost below. Batch and upload requests process sequentially *inside* one request, so throughput scales by adding instances rather than by raising per-instance concurrency. **If you run the `nominatim` provider, read this together with [Running the `nominatim` provider](#running-the-nominatim-provider)**: the request spacing is per-instance, while the usage policy limit is per-application, so adding instances multiplies the rate the endpoint sees. |
 | Disk | None. Nothing is written at runtime. |
 
-**Where 512 MiB and 16 come from.** The sizing driver is the *response*, not the request — which is the opposite of what the 1048576-byte body ceiling suggests, and worth knowing before tuning either number. The F-008 error schema repeats `raw_value` in every error object alongside the copy already in the result, so a large input is amplified on the way out. Measured on Node 22 against the running service:
+**What one request costs.** The sizing driver is the *response*, not the request, which is worth knowing before tuning the envelope. The F-008 error schema repeats `raw_value` in every error object alongside the copy already in the result, so a large input is amplified on the way out. Measured on Node 22 against the running service, one fresh process per payload, peak heap reported as the rise above a collected baseline:
 
 | Request | Request size | Response size | Peak heap for that request |
 |---------|--------------|---------------|----------------------------|
-| 1000 unparseable addresses | 0.02 MiB | 0.40 MiB | 5.6 MiB |
-| 1000 addresses failing two validation rules | 0.05 MiB | 0.95 MiB | 3.4 MiB |
-| 1000 addresses of ~1 KiB each (body at the ceiling) | 0.96 MiB | **6.40 MiB** | **14.8 MiB** |
-| The same 1000 rows as a CSV upload | 0.05 MiB | 0.95 MiB | 7.3 MiB |
+| 1000 unparseable addresses | 6015 bytes | 381735 bytes (0.36 MiB) | 1.65 MiB |
+| 1000 addresses failing two validation rules | 31015 bytes (0.03 MiB) | 508735 bytes (0.49 MiB) | 2.32 MiB |
+| 1000 addresses of ~1 KiB each | 1002015 bytes (0.96 MiB) | **4392735 bytes (4.19 MiB)** | **11.30 MiB** |
+| The same 1000 rows as a CSV upload | 32123 bytes (0.03 MiB) | 508735 bytes (0.49 MiB) | 2.64 MiB |
 
-The worst case is 14.8 MiB for one request, against a resident baseline of 55–65 MiB. Sixteen of those at once is about 237 MiB, which together with the runtime sits near 300 MiB and leaves real headroom inside 512 MiB — headroom V8 requires, since it does not collect at 100% of the heap. A cap of 32 would put the same product at 472 MiB and leave none, which is why the figure is 16.
+Two rows repay a second look. **The third is the amplification figure**: 0.96 MiB in becomes 4.19 MiB out, a factor of 4.4, entirely because each of the 1000 error objects carries its own copy of a ~1 KiB `raw_value`. That factor, not the request size, is what the memory envelope has to absorb — and it is why the cost is set by the *length* of the addresses and not only by their number. **The fourth row is the same 1000 rows as the second**, delivered as a CSV upload instead of a JSON batch: the two responses are byte-identical at 508735 bytes, so the pair isolates the cost of the delivery mechanism alone, which is the difference between 2.32 and 2.64 MiB.
 
-*Source: Technical Specification §8.1.1.1; `server.js` `MAX_CONNECTIONS`; measured with a 1000-item batch and a 1000-row upload.*
+The worst of the four is 11.30 MiB of heap for one request. Divide the envelope by that per-request cost to size platform concurrency for your own traffic, and leave headroom: V8 does not collect at 100% of the heap. Because this process caps no number of sockets, that division is the sizing exercise — see [Mandatory edge controls](#mandatory-edge-controls), row 4.
+
+*Source: Technical Specification §8.1.1.1; measured with a 1000-item batch and a 1000-row upload.*
 
 ### Recovery expectations
 
@@ -1337,11 +1632,11 @@ Two probes, two different questions.
 
 | | `/health` | `/ready` |
 |---|-----------|----------|
-| Question | Is this process able to serve a request? | Is this instance able to do useful work? |
-| Checks | nothing beyond the process itself | `GEOCODING_PROVIDER` is set to an accepted value; the dataset is readable; at least one provider in the resolved chain has its credentials **and** an endpoint host that resolves |
+| Question | Is this process able to serve a request? | Is this instance configured to do useful work? |
+| Checks | nothing beyond the process itself | `GEOCODING_PROVIDER` is set to an accepted value; the dataset is readable; at least one provider in the resolved chain has its credentials |
 | Success body | `{"status":"ok"}` | `{"status":"ready","provider":"census","dataset_records":50}` |
 | Failure | none by design | `500` with `{"status":"not_ready", ...}` and a `message` naming the cause as a provider plus a fixed reason code |
-| Cost | approximately 1.5 ms, no I/O | 2–18 ms healthy: one 2250-byte file read and one name resolution. Bounded at 20 s worst case |
+| Cost | approximately 1.5 ms, no I/O | 1.6–7.0 ms: one 2250-byte file read, and nothing upstream contacted |
 | Cancellable | not applicable — no I/O to abandon | yes: a disconnected client gets nothing written, an expired deadline gets the deadline outcome |
 | Use for | liveness / restart decisions | routing / traffic decisions |
 
@@ -1367,17 +1662,20 @@ An orchestrator already treats a non-zero exit as a failed start, so nothing is 
 
 ## Performance Characteristics
 
-Measured on the running service against the bundled dataset, `GEOCODING_PROVIDER=census`, over a live network. Numbers are `curl`'s `time_total`, so they include client and network time.
+Measured on Node.js 24.19.0 against the bundled dataset, `GEOCODING_PROVIDER=census`, over a live network. Numbers are `curl`'s `time_total`, so they include client and network time. Sample sizes are given because two of these rows have a wide spread that a single figure would misrepresent.
 
 | Operation | Measured | Dominated by |
 |-----------|----------|--------------|
-| `GET /health` | 1.5 – 7.7 ms (first call warmest-path slowest) | process scheduling |
-| `GET /ready` | 2.1 – 5.3 ms | one 2250-byte file read |
+| `GET /health` | 1.0 – 15.4 ms, n=20 (first call slowest) | process scheduling |
+| `GET /ready` | 1.6 – 7.0 ms | one 2250-byte file read |
 | `POST /api/address`, validation failure | 1.5 – 1.7 ms | nothing — the pipeline short-circuits before any provider call |
-| `POST /api/address`, full pipeline with a provider match | 141 – 341 ms | the provider round trip |
+| `POST /api/address`, full pipeline with a provider match | 132 – 336 ms, n=8 | the provider round trip |
 | `POST /api/upload`, all 50 dataset records | 7.1 – 7.4 s (about 145 ms per address) | 50 sequential provider round trips |
 
 The shape of that table is the important part: the local stages — parse, validate, normalize — cost approximately 1.5 ms per address, and everything else is the provider. A batch's duration is therefore roughly the item count times one provider round trip, and the way to make it faster is a faster or nearer provider, not faster local code.
+
+**Why `/ready` costs slightly more than `/health`, and why it is still cheap.** `/health` answers from the process alone, while `/ready` additionally reads the 2250-byte dataset from disk and inspects the environment. Both are local: nothing upstream is contacted, so neither probe can hang on a provider and any probe timeout works, including the platform default. The consequence to keep in mind is not cost but coverage — a provider that is configured yet unreachable still reports ready, and that surfaces as `geocoding_error` on real traffic rather than in the probe.
+Source: `server.js` `handleGetReady`
 
 *Per-stage budget and batch targets are governed by Technical Specification §6.3.7.1; the figures above are what this implementation measured rather than a restatement of that budget.*
 
@@ -1395,7 +1693,7 @@ What that means in practice:
 
 If you are processing a large batch, or working against slow providers, split it into smaller requests sized to finish inside the deadline.
 
-A separate, shorter bound applies before the handler runs at all: `headersTimeout` closes a connection whose header block has not arrived within 10 seconds, answering `408 Request Timeout`. It is enforced by a sweep running every second, so the observed close lands at 10.0–11.0 s. This is about the client's sending speed rather than the service's processing speed, and the two limits do not compose — a request that arrives promptly gets the full 30-second deadline regardless.
+Receiving the request is bounded separately from answering it, by the same 30-second figure: `requestTimeout` covers the client's sending speed and the operation deadline covers the service's processing speed. The two do not compose — a request that arrives promptly gets the full 30-second deadline regardless of how long its receipt took.
 
 ---
 
@@ -1476,11 +1774,11 @@ The message is deliberately terse — provider response text is never echoed int
 
 | Message you see | Cause | Resolution |
 |-----------------|-------|------------|
-| `GEOCODING_PROVIDER is not set. Set it to one of ...` | The variable is unset or blank. There is no default. | Set it. Use `fallback` for the chain — see [Configuration Reference](#configuration-reference). |
+| `GEOCODING_PROVIDER is not set. Set it to one of ...` | The variable is unset or blank. There is no default. | Set it. `census` is the recommended value — free, no credential. Do not reach for `nominatim` or `fallback` without reading [Running the `nominatim` provider](#running-the-nominatim-provider) first. |
 | `GEOCODING_PROVIDER is not one of ... Set it to one of those values.` | Unrecognized value. Comparison is exact, so `Census` fails where `census` succeeds. The rejected text is deliberately not repeated back — the value you set is the one to check. | Use one of the five values, lower case. |
 | `Every provider failed (google: GOOGLE_MAPS_API_KEY is not configured.)` | Metered provider selected with no credential. The same shape appears for `smartystreets`. | Set the named variable. |
 | `Every provider failed (<provider>: upstream_status)` | The provider answered with an error status. Transient statuses were already retried. | Check the provider's status page and your quota. |
-| `Every provider failed (<provider>: malformed_payload)` | The provider answered 200 with a body that does not match its documented shape — an unparseable body, missing fields, non-finite coordinates, or an undocumented SmartyStreets precision tier. | Usually transient or a provider-side change. If it persists, the provider's response format may have changed. |
+| `Every provider failed (<provider>: malformed_payload)` | The provider answered 200 with a body that does not match its documented shape — an unparseable body, missing fields, non-finite coordinates, a coordinate outside its valid range (latitude beyond ±90 or longitude beyond ±180), or an undocumented SmartyStreets precision tier. | Usually transient or a provider-side change. If it persists, the provider's response format may have changed. |
 | `Every provider failed (<provider>: unavailable)` | A failure this service could not classify. | Reproduce and check the provider directly. |
 | `Normalized address is missing required <fields> for a geocoding query.` | `geocodeAddress` was called directly with an incomplete `NormalizedAddress`. Unreachable through the HTTP endpoints, where validation runs first. | Pass all four of `street_norm`, `city_norm`, `state_norm`, `zip5`. |
 | `Processing exceeded the 30000 ms request deadline.` | The request hit the end-to-end deadline. Expected for large batches, since addresses are processed sequentially. | Split the batch. Results completed before the deadline are still in the response — see [Performance Characteristics](#performance-characteristics). |
@@ -1495,12 +1793,11 @@ The message is deliberately terse — provider response text is never echoed int
 | `404` on a request you believe is right | Method and path must both match. `GET /api/address` is unmatched; the endpoint is `POST`. | Check the method against the endpoint table. |
 | `415` with `Content-Type must be application/json` | The header is missing or wrong | Add `-H 'Content-Type: application/json'`. |
 | `415` on an upload naming your file | The file part is not a CSV | Send a `.csv` filename, or set the part type: `-F 'file=@data.csv;type=text/csv'`. |
-| `413` on a batch you consider small | Either more than 1000 items, or a body over 1048576 bytes | Split the request. The message says which limit was hit. |
+| `413` on a batch you consider small | More than 1000 items, or an upload of more than 1000 data rows. Size in bytes is never the cause — there is no byte limit | Split the request. The message says which limit was hit and, where it can, the exact count. |
 | `EBADENGINE` during `npm install` | Node.js older than 24 | Install Node.js 24.19.0 or newer; see [Prerequisites](#prerequisites). |
 | Every ZIP fails with `invalid_zip` when reading a CSV yourself | A naive comma split left a quote character on the value | Use an RFC 4180 parser. The failure is worked through in [Data Contract](#data-contract). |
-| `/ready` returns `500` while `/health` returns `200` | Dependency problem, not a process problem: `GEOCODING_PROVIDER` unset or unknown, unreadable dataset, or no usable provider in the resolved chain | The `message` names the cause. `"provider":null` means the variable is unset; `"provider":"invalid"` means it holds something outside the five accepted values, and the value itself is not echoed back. |
-| `/ready` reports `endpoint_unreachable` for a provider you know exists | The provider's host could not be resolved from this instance: no DNS, an egress policy that blocks it, or a private route that is missing. Configuration is fine; the network path is not. | Resolve the host from inside the container — `getent hosts nominatim.openstreetmap.org`. Check the egress rules and any DNS policy. Selecting a different provider is the immediate workaround. |
-| `/ready` takes about 20 seconds to answer, then reports `endpoint_unreachable` | Name resolution is not failing, it is hanging. Each probe waits out its provider's own timeout — Census 10 s then Nominatim 10 s. | Fix the resolver rather than the timeout. A DNS server that accepts queries and never answers produces exactly this. |
+| `/ready` returns `500` while `/health` returns `200` | Configuration problem, not a process problem: `GEOCODING_PROVIDER` unset or unknown, unreadable dataset, or no provider in the resolved chain holding the credential it needs | The `message` names the cause. `"provider":null` means the variable is unset; `"provider":"invalid"` means it holds something outside the five accepted values, and the value itself is not echoed back. |
+| `/ready` says `ready` but every address returns `geocoding_error` | The probe checks configuration, not connectivity, so this is the failure it deliberately cannot catch: the provider host is unreachable from this instance — no DNS, an egress policy that blocks it, or a missing private route. | Read the `message` on the error: `Every provider failed (<provider>: transport_failure)` or `(<provider>: timeout)` points at the network path rather than at the configuration. Resolve the host from inside the container — `getent hosts nominatim.openstreetmap.org` — then check the egress rules and any DNS policy. Selecting a different provider is the immediate workaround. |
 | A request returns nothing at all and the connection closes | The client disconnected before the response was written, so the service deliberately wrote nothing — there was no longer anywhere to write it. Provider work stops at the same moment. | Check the calling side's own timeout. If it is below 30 seconds, it will abandon requests this service would have answered. |
 | A large batch returns with deadline errors on later rows | Expected. Addresses are processed sequentially and the end-to-end deadline is 30 seconds. | Split the batch. Earlier rows keep their results and `total` still matches what you sent. |
 | A batch is slower than expected | One provider round trip per address, sequentially | See [Performance Characteristics](#performance-characteristics). Split the batch so it finishes inside the 30-second deadline. Adding instances raises total throughput, but note the Nominatim caveat in [Running the `nominatim` provider](#running-the-nominatim-provider). |
@@ -1522,16 +1819,27 @@ That runs `jsdoc -c jsdoc.json` and writes to `docs/api/`:
 | File | Contents |
 |------|----------|
 | `docs/api/index.html` | This README, rendered as the home page — `jsdoc.json` sets `opts.readme` to `README.md` |
-| `docs/api/module-server.html` | The API reference: all 24 functions, the six type definitions, and the callback |
+| `docs/api/module-server.html` | The API reference: all 24 exported functions, the six type definitions, and the callback. The 21 `@private` helpers are deliberately absent — JSDoc omits them, which is what keeps the published surface exactly the public API |
 | `docs/api/server.js.html` | The annotated source, inline comments included |
 
-View it by opening `docs/api/index.html` in a browser, or serve the directory:
+**Prefer opening `docs/api/index.html` directly in a browser.** It is a static tree of files on your disk; it needs no server, and a `file://` URL exposes nothing to the network. Reach for a server only if you specifically need one — the generated pages work fine without.
+
+If you do need one, bind it to loopback and disable caching:
 
 ```bash
-npx --yes http-server@14.1.1 docs/api -p 8080
+npx --yes http-server@14.1.1 docs/api -p 8080 -a 127.0.0.1 -c-1
 ```
 
-That static server is a convenience, not a project dependency — nothing in `package.json` requires it. The version is pinned for the same reason the two optional Markdown commands below are: an unpinned `npx` invocation resolves to whatever the registry publishes at the moment it runs, which is a different program each time and not one this project has checked.
+Every flag there is load-bearing, and two of them are security-relevant rather than cosmetic:
+
+- **`-a 127.0.0.1` restricts it to loopback.** Without it `http-server` binds `0.0.0.0` — every interface on the machine, reachable by anything on your network or, on a shared or cloud host, potentially further. What it would be serving is not innocuous: `docs/api/server.js.html` is the full annotated source, and `docs/api/index.html` is this README including its executed examples and the real coordinates in them. Do not run it on a bastion, a shared build host, or anything with a public interface.
+- **`-c-1` disables caching.** The default is `-c3600`, which tells clients to hold the generated pages for an hour — so a stale page keeps being served after you have rebuilt, and the content lingers in a browser cache after you are done with it.
+- **Run it without credentials in the environment.** It is a static file server and needs none. A shell that has `GOOGLE_MAPS_API_KEY` or the SmartyStreets pair exported does not need to be the shell that runs it.
+- **Stop it when you are finished.** It has no idle timeout and will keep serving for as long as the process lives.
+
+That static server is a convenience, not a project dependency — nothing in `package.json` requires it, and it is deliberately invoked through `npx` rather than added to the manifest. The version is pinned for the same reason the two optional Markdown commands below are: an unpinned `npx` invocation resolves to whatever the registry publishes at the moment it runs, which is a different program each time and not one this project has checked. Note that pinning the top-level version is **not** the same as pinning what runs: `npx` still resolves that package's own ranged transitive dependencies fresh on each invocation, so an `npx` tool is never fully reproducible. That is an acceptable trade for a local preview you can also skip entirely — it is not acceptable for anything in a build or deployment path. See [Supply chain and reproducibility](#supply-chain-and-reproducibility).
+
+**Do not publish `docs/api/` to a public origin.** It is excluded from version control by `.gitignore` for a build-hygiene reason, but there is a second reason not to serve it: it embeds this README's executed examples, which contain real addresses and coordinates from the sample dataset. If you do publish it, the header policy for it is a **document** policy — CSP and frame-ancestors, unlike the JSON API in [TLS termination](#tls-termination) — and it should be treated as a separate artifact with its own review.
 
 Two things worth knowing about the build. `jsdoc.json` sets `allowUnknownTags` to `false`, so a malformed or non-standard tag **fails the build** rather than passing silently; the documentation build is the only automated check on annotation quality here. And because the README is the generated home page, editing either `README.md` or `server.js` changes the output — re-run `npm run docs` after either.
 
@@ -1550,11 +1858,11 @@ Three known limits of the generated copy, all consequences of the default JSDoc 
 ```text
 .
 ├── README.md                 # this document
-├── server.js                 # the service: 24 JSDoc-annotated functions, 6 typedefs, zero runtime dependencies
+├── server.js                 # the service: 24 exported functions plus 21 private helpers, all JSDoc-annotated, 6 typedefs, zero runtime dependencies
 ├── package.json              # engines.node >=24.0.0, the start and docs scripts, jsdoc as the only dependency
 ├── jsdoc.json                # documentation build: source, destination, README home page, strict tag checking
 ├── .env.example              # the five configuration options, with empty values
-├── .gitignore                # excludes node_modules/, docs/api/, and .env
+├── .gitignore                # excludes node_modules/ and docs/api/ - exactly two patterns, and NOT .env
 ├── geoaddress-50-csv.csv     # 50 sample records - read-only reference, never modified
 └── docs/
     └── api/                  # generated by `npm run docs`, not committed
@@ -1578,8 +1886,9 @@ Deliberately absent. Each of these is excluded by the specification, and none is
 | Address autocomplete | No suggestion or type-ahead endpoint |
 | Reverse geocoding | Coordinates to address is not offered; the pipeline runs one way |
 | Address history and versioning | Nothing is stored, so nothing has a history |
-| User authentication | No credential, token, or session is checked. Put an authenticating proxy in front if the service is exposed. |
-| Rate limiting | No per-client throttle. The only spacing is the Nominatim adapter's one-request-per-second floor, which protects that provider rather than this service — and which is per-instance, not per-deployment. |
+| User authentication | No credential, token, or session is checked — all five endpoints answer anyone who can reach the port. **Authenticated edge access is a deployment prerequisite, not an option: see [Mandatory edge controls](#mandatory-edge-controls).** |
+| Rate limiting | No per-client throttle. The only spacing is the Nominatim adapter's one-request-per-second floor, which protects that provider rather than this service — and which is per-instance, not per-deployment. The in-process caps on connections, body size, and batch size bound *memory*; they are not abuse control. **See [Mandatory edge controls](#mandatory-edge-controls).** |
+| Circuit breaking and provider budgets | No breaker and no spend cap. A provider outage turns each request into a full timeout-and-retry walk of the chain, and nothing in this service limits what that costs upstream. **See [Mandatory edge controls](#mandatory-edge-controls), rows 5 and 8.** |
 | Caching | Every request re-runs the pipeline, including the provider call. Two identical requests cost two provider calls. The OSMF Nominatim Usage Policy *requires* caching of results, so a deployment using that provider must supply a cache in front of this service or in front of its own Nominatim instance. |
 | OpenStreetMap attribution | Not emitted. Nominatim returns a `licence` field, and its usage policy requires attribution to be clearly displayed, but `GeocodeResult` has five specification-fixed keys with no room for it. **A surface presenting Nominatim-derived coordinates to end users must carry OpenStreetMap attribution itself.** Emitting it through the API would need a change to the frozen response contract. |
 | Persistent storage | No database. The bundled CSV is read-only sample data, not a store. |
@@ -1652,7 +1961,8 @@ These are the hosts the service issues requests to, not documentation links — 
 | Google Maps | `https://maps.googleapis.com/maps/api/geocode/json` |
 | SmartyStreets | `https://us-street.api.smarty.com/street-address` |
 
-All four hosts are compiled in as module constants and none is configurable, so no user input and no environment value can redirect a provider call.
+All four hosts are compiled in as module constants and none is configurable, so no user input and no environment value can redirect a provider call. **Nor can the upstream redirect it.** Provider requests are issued with redirect following disabled, so a `3xx` from any of these hosts is refused rather than followed, and the `Location` header is neither read nor logged. Without that, a compromised or misconfigured upstream could point the service — carrying a SmartyStreets `Authorization` header or a Google key — at a host of its choosing, and a redirect is the one way a fixed endpoint constant can still be circumvented. The refusal is reported as a non-retryable provider failure, because a redirect is a deliberate answer rather than a transient fault and retrying it would only repeat the refusal.
+Source: `server.js` `fetchProvider`
 
 <a id="external-policy-and-reference-material"></a>
 
@@ -1665,3 +1975,8 @@ All four hosts are compiled in as module constants and none is configurable, so 
 | Google Geocoding API `location_type` | The ordered categories behind the `google` confidence mapping |
 | Smarty US Street API `metadata.precision` | The documented tier set `Unknown`, `Zip5`–`Zip9`, `Street`, `Parcel`, `Rooftop` |
 | Smarty geocoding accuracy guidance | Why `Parcel` is mapped to `approximate` rather than `exact` |
+| Node.js security releases, **March 24, 2026** — including CVE-2026-21717 (V8 HashDoS via `JSON.parse`, rated Medium, fixed in **24.14.1**) | The lower bound of the runtime security floor — see [The runtime version is a security control](#the-runtime-version-is-a-security-control) |
+| Node.js security releases, **July 29, 2026** — 11 CVEs, three rated High, fixed in **24.18.1**; includes the HTTP header-count/message-framing fix relevant to forwarding proxies | The upper bound of the runtime security floor, and why a proxied deployment specifically needs it |
+| Node.js release schedule and LTS status | Why **24.19.0** is the pinned Active LTS ("Krypton") rather than a Current release |
+| Google Maps Platform API key best practices — API restriction, application/IP restriction, and the requirement to authenticate client access to proxy servers | Rows 6, 7, and 8 of [Mandatory edge controls](#mandatory-edge-controls) |
+| Docker Hub registry manifest for `node:24.19.0-slim` | The reviewed base-image digest pinned in [Container build](#container-build) — `linux/amd64`, `linux/arm64/v8`, `linux/ppc64le` |
