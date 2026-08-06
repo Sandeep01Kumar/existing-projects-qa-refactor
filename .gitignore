@@ -1,0 +1,5 @@
+# Dependency install tree created by npm install.
+node_modules/
+
+# Generated JSDoc HTML output; location set by jsdoc.json opts.destination.
+docs/api/
