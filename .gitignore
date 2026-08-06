@@ -3,3 +3,6 @@ node_modules/
 
 # Generated JSDoc HTML output; location set by jsdoc.json opts.destination.
 docs/api/
+
+# Local environment file created by "cp .env.example .env"; holds provider credentials.
+.env
