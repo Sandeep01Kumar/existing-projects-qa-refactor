@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "docs": "jsdoc -c jsdoc.json"
+    "docs": "jsdoc -c jsdoc.json && node tools/docs-postprocess.js"
   },
   "devDependencies": {
     "jsdoc": "4.0.5"

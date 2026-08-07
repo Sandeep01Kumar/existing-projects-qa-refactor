@@ -47,6 +47,7 @@ curl -s -X POST http://localhost:8000/api/address \
 14. [Performance Characteristics](#performance-characteristics)
 15. [Troubleshooting](#troubleshooting)
 16. [Generating API Documentation](#generating-api-documentation)
+    - [What the post-processing step does](#what-the-post-processing-step-does)
 17. [Project Structure](#project-structure)
 18. [Limitations and Out of Scope](#limitations-and-out-of-scope)
 19. [References](#references)
@@ -2092,13 +2093,19 @@ The JSDoc annotations in `server.js` render to a browsable HTML reference:
 npm run docs
 ```
 
-That runs `jsdoc -c jsdoc.json` and writes to `docs/api/`:
+That runs two steps in sequence — `jsdoc -c jsdoc.json`, then `node tools/docs-postprocess.js` — and writes to `docs/api/`:
 
 | File | Contents |
 |------|----------|
 | `docs/api/index.html` | This README, rendered as the home page — `jsdoc.json` sets `opts.readme` to `README.md` |
 | `docs/api/module-server.html` | The API reference: all 24 exported functions, the six type definitions, and the callback. The 21 `@private` helpers are deliberately absent — JSDoc omits them, which is what keeps the published surface exactly the public API |
 | `docs/api/server.js.html` | The annotated source, inline comments included |
+| `docs/api/styles/docs-enhancements.css` | Written by the post-processing step. Corrects the default template's presentation — see [What the post-processing step does](#what-the-post-processing-step-does) |
+| `docs/api/scripts/mermaid-init.js` | Written by the post-processing step. Renders the six diagrams in the browser |
+| `docs/api/scripts/mermaid.min.js` | The pinned diagram renderer, cached into the tree on the first build |
+| `docs/api/geoaddress-50-csv.csv`, `package.json`, `jsdoc.json`, `.env.example` | Copies of the four repository files this document links to by path, placed beside the generated pages so those links resolve from there |
+
+The second step exists because the default JSDoc template is a fixed HTML shell with no configuration surface for any of this, and this project deliberately ships no third-party template. Correcting the generated HTML after the fact is the only route that does not add a dependency. `tools/docs-postprocess.js` uses Node core only, is safe to re-run — it stamps each page it rewrites and skips a page already stamped — and fails the build rather than publishing something it cannot vouch for.
 
 **Prefer opening `docs/api/index.html` directly in a browser.** It is a static tree of files on your disk; it needs no server, and a `file://` URL exposes nothing to the network. Reach for a server only if you specifically need one — the generated pages work fine without.
 
@@ -2119,16 +2126,25 @@ That static server is a convenience, not a project dependency — nothing in `pa
 
 **Do not publish `docs/api/` to a public origin.** It is excluded from version control by `.gitignore` for a build-hygiene reason, but there is a second reason not to serve it: it embeds this README's executed examples, which contain real addresses and coordinates from the sample dataset. If you do publish it, the header policy for it is a **document** policy — CSP and frame-ancestors, unlike the JSON API in [TLS termination](#tls-termination) — and it should be treated as a separate artifact with its own review.
 
-Two things worth knowing about the build. `jsdoc.json` sets `allowUnknownTags` to `false`, so a malformed or non-standard tag **fails the build** rather than passing silently; the documentation build is the only automated check on annotation quality here. And because the README is the generated home page, editing either `README.md` or `server.js` changes the output — re-run `npm run docs` after either.
+Three things worth knowing about the build. `jsdoc.json` sets `allowUnknownTags` to `false`, so a malformed or non-standard tag **fails the build** rather than passing silently; the documentation build is the only automated check on annotation quality here. `jsdoc.json` also enables `plugins/markdown`, which ships inside JSDoc itself and adds no dependency — it is what makes the backticked identifiers and bold text in `server.js`'s comments render as inline code and emphasis on `docs/api/module-server.html` rather than as literal punctuation. And because the README is the generated home page, editing either `README.md` or `server.js` changes the output — re-run `npm run docs` after either.
 
-Two known limits of the generated copy, both consequences of the default JSDoc template, and both stated as measured rather than as expected:
+<a id="what-the-post-processing-step-does"></a>
 
-- **Relative links do not open on the generated page.** This document's relative links — `server.js`, `geoaddress-50-csv.csv`, `package.json`, `jsdoc.json`, `.env.example`, and the `docs/api/…` links in the [Code Walkthrough](#code-walkthrough) — are written relative to the **repository root**, which is where the README lives. Rendered into `docs/api/index.html` they resolve relative to `docs/api/` instead, so `server.js` becomes `docs/api/server.js` and 404s. Read the repository copy to follow the source links. For the two generated pages there is a direct substitution instead of a dead end, because they are siblings of the home page there: use `module-server.html#~<symbol>` and `server.js.html`, or the sidebar.
-- **Backticks inside JSDoc comments render literally.** On `docs/api/module-server.html` they appear as backtick characters rather than as inline code, because no Markdown plugin is configured — `jsdoc.json` is kept to the minimum key set. The text is unaffected; only its styling is.
+### What the post-processing step does
 
-**In-document cross-references, by contrast, do work on the generated page** — a point worth stating because the mechanism is not obvious and is easy to break. The default template's Markdown renderer emits **no** heading identifiers of its own: every generated heading is a bare `<h2>` or `<h3>`. What makes `#setup-instructions` resolve is that this document writes its own `<a id="setup-instructions"></a>` immediately above the heading, and those literal anchors survive rendering. All 49 fragment targets in this document have one, verified against a fresh build, and they scroll in the browser. The consequence for anyone editing this file: **a new cross-reference needs a new anchor beside its heading.** A GitHub-style slug alone will jump on GitHub and do nothing here, silently.
+Each item below is a correction to something measured in the generated output, not a preference. The figures are before-and-after from a real browser against a real build.
 
-A third limit runs the other way, affecting the repository copy rather than the generated one. The eight `docs/api/…` links in this document have no target until `npm run docs` has produced the tree, and because `docs/api/` is git-ignored they never resolve on GitHub at all. A link checker run from the repository root reports exactly those eight and nothing else on a fresh clone:
+- **It rebases this document's repository-root-relative links.** `server.js`, `geoaddress-50-csv.csv`, `package.json`, `jsdoc.json`, `.env.example` and the `docs/api/…` links in the [Code Walkthrough](#code-walkthrough) are written relative to the repository root, which is where the README lives. Rendered into `docs/api/index.html` they would otherwise resolve against `docs/api/`, so `server.js` became `docs/api/server.js` and `docs/api/module-server.html` doubled the directory — 21 anchors across 7 targets, all dead. In the generated copy the documentation links now point at their siblings (`server.js.html`, `module-server.html#~<symbol>`) and the four plain files are copied in beside the pages, so every one resolves. **The authored links in this file are left exactly as they are**, because they are correct where this file is read. Measured after the fix: 13 distinct in-tree targets, all HTTP 200, and the same eight links clicked over both a served root and a `file://` URL with zero failures.
+- **It verifies every link in the generated tree at build time.** Every `href` and `src` must resolve to a file that exists, and every fragment must match an `id`, or the build fails with the list. That is what stops the rebasing above from silently rotting. The one documented exemption is `server.js.html#line<N>`, whose identifiers the template's own `scripts/linenumber.js` attaches in the browser.
+- **It renders the six Mermaid diagrams.** GitHub draws fenced `mermaid` blocks natively; the JSDoc template does not, and showed all six as raw diagram source with literal `<br/>` markers. Each block is now re-tagged for the renderer and the page loads a pinned Mermaid **11.16.1** bundle whose SHA-384 is `aBQXj4hK6Jm05i7aQAsUV3bLdSUrHX1BGYfMB0166TtWt/RRaw+h0Eelme9OCOvy`. The digest is checked before the bundle is written or referenced, and a mismatch fails the build — publishing unverified third-party script from a documentation page is not something to wave through. The bundle is cached inside `docs/api/` on the first build and reused after that, so a rebuild needs no network. For a machine that has none at all, point `DOCS_MERMAID_BUNDLE` at a local copy of that exact file; the digest is still enforced. If the download fails outright the build still succeeds, and the pages fall back to the pinned URL with an `integrity` attribute so the reader's browser performs the same check. It is the UMD build loaded with a classic `<script>` tag on purpose: an ES module would be blocked by the origin rules that apply to `file://`, which is the workflow recommended above.
+- **It makes the pages responsive.** The template emits no viewport declaration and no media query at any width, so a 375px-wide device laid the page out at 980px and scaled it down to about a third — roughly 5px of effective body text, and every link below a usable touch size. The pages now declare a viewport, the two floated columns stack below 900px, and the base text is 16px. Measured at 375, 768, 1280 and 1920: no page-level horizontal overflow at any of them, against 303px of it on the API reference before.
+- **It gives wide content somewhere to go.** A reference table or a long example wider than the column used to spill across the page with no way to scroll it back. Every table is now wrapped in a container that scrolls on its own axis, and so does every code block. Measured: 221 containers whose content is wider than their box, and all 221 scroll — nothing is clipped and unreachable.
+- **It corrects the shell's semantics.** Two skip links become the first focusable elements; the sidebar moves ahead of the content in the source order — it keeps its position on the right, because the template floats it there and float order does not follow source order — and the content wrapper becomes a real `<main>` landmark. Reaching the navigation by keyboard took **216** Tab presses; it now takes **3**. The template's placeholder empty heading and its duplicate `<h1>` on this page are removed, the API reference's headings are renumbered so the levels descend one at a time instead of skipping twice, and every table header cell gains a `scope`. Comparison tables authored with an empty top-left corner cell get their row labels promoted to row headers, which Markdown itself cannot express.
+- **It fixes the palette.** The template's link colour reached 3.31:1 against white and carried no underline, its muted metadata 2.32:1, its table and gutter rules 1.36:1, and its syntax highlighting as little as 2.51:1. All of it is re-based above the WCAG AA floor, prose links are underlined so colour is not the only cue, and there is a visible focus ring. Lighthouse's accessibility score went from **69** to **100** on this page and **80** to **100** on the API reference, at both desktop and mobile, with no failing audit left on either.
+
+**In-document cross-references work on the generated page**, and the mechanism is worth stating because it is not obvious and is easy to break. The default template's Markdown renderer emits **no** heading identifiers of its own: every generated heading is a bare `<h2>` or `<h3>`. What makes `#setup-instructions` resolve is that this document writes its own `<a id="setup-instructions"></a>` immediately above the heading, and those literal anchors survive rendering. All fragment targets in this document have one, verified against a fresh build, and they scroll in the browser. The consequence for anyone editing this file: **a new cross-reference needs a new anchor beside its heading.** A GitHub-style slug alone will jump on GitHub and do nothing here, silently.
+
+One limit remains, and it runs the other way — it affects the repository copy rather than the generated one. The `docs/api/…` links in this document have no target until `npm run docs` has produced the tree, and because `docs/api/` is git-ignored they never resolve on GitHub at all. A link checker run from the repository root reports exactly those and nothing else on a fresh clone:
 
 ```bash
 npx --yes markdown-link-check@3.15.0 README.md
@@ -2147,10 +2163,12 @@ Run the documentation build first and it reports none — measured, on the tree 
 ├── README.md                 # this document
 ├── server.js                 # the service: 24 exported functions plus 21 private helpers, all JSDoc-annotated, 6 typedefs, zero runtime dependencies
 ├── package.json              # engines.node >=24.0.0, the start and docs scripts, jsdoc as the only dependency
-├── jsdoc.json                # documentation build: source, destination, README home page, strict tag checking
+├── jsdoc.json                # documentation build: source, destination, README home page, strict tag checking, bundled markdown plugin
 ├── .env.example              # the five configuration options, with empty values
 ├── .gitignore                # excludes node_modules/ and docs/api/ - exactly two patterns, and NOT .env or package-lock.json
 ├── geoaddress-50-csv.csv     # 50 sample records - read-only reference, never modified
+├── tools/
+│   └── docs-postprocess.js   # second half of `npm run docs` - see "What the post-processing step does"; Node core only, nothing imports it at runtime
 └── docs/
     └── api/                  # generated by `npm run docs`, not committed
         ├── index.html        # this README
@@ -2158,7 +2176,7 @@ Run the documentation build first and it reports none — measured, on the tree 
         └── server.js.html
 ```
 
-Eight paths: **six authored files, one pre-existing read-only dataset, and one generated tree.** The six authored files are `README.md`, `server.js`, `package.json`, `jsdoc.json`, `.env.example`, and `.gitignore`; `geoaddress-50-csv.csv` came with the repository and is never modified; `docs/api/` is produced by `npm run docs` and is not committed. There is no `src/`, no build step, and no test harness in this repository.
+Nine paths: **seven authored files, one pre-existing read-only dataset, and one generated tree.** The seven authored files are `README.md`, `server.js`, `package.json`, `jsdoc.json`, `.env.example`, `.gitignore`, and `tools/docs-postprocess.js`; `geoaddress-50-csv.csv` came with the repository and is never modified; `docs/api/` is produced by `npm run docs` and is not committed. There is no `src/` and no test harness in this repository. The only build step is the documentation build — the service itself is not built, transpiled, or bundled, and `tools/docs-postprocess.js` is never loaded by a process serving requests.
 
 ---
 
