@@ -32,6 +32,7 @@ curl -s -X POST http://localhost:8000/api/address \
     - [Supply chain and reproducibility](#supply-chain-and-reproducibility)
 7. [Quick Start](#quick-start)
 8. [API Documentation](#api-documentation)
+    - [Responses the application does not write](#responses-the-application-does-not-write)
 9. [Data Contract](#data-contract)
 10. [Code Walkthrough](#code-walkthrough)
 11. [Configuration Reference](#configuration-reference)
@@ -277,6 +278,8 @@ npm start          # equivalently: node server.js
 
 The service process **writes nothing to standard output or standard error** when it starts. That is deliberate — it emits no log line the specification does not call for — so confirm it is live with the request below rather than by waiting for a startup message that will never arrive. One caveat about what you will see: `npm start` prints npm's own two lifecycle lines, `> address-geocoding-service@1.0.0 start` and `> node server.js`, before handing off. That output is npm's, not the service's; `node server.js` prints nothing at all. Measured: 59 bytes on stdout from `npm start`, all of it npm's banner, and 0 bytes from the process itself on either stream.
 
+**Know what you have just started.** The listener binds every interface, not just loopback, and the service has no authentication and no rate limiting of its own — so on your own machine this is fine, and on a shared or network-reachable host it is not until something restricts who can reach the port. [Local operation](#local-operation) shows the two wildcard listeners as measured, and [Mandatory edge controls](#mandatory-edge-controls) row 9 is the control.
+
 ### 5. Verify
 
 ```bash
@@ -331,6 +334,19 @@ This applies to the **documentation build only**. The service has zero runtime d
 - **`npm ci` and `npm audit` do not work on the repository as cloned.** Both read a lockfile. Measured on a fresh clone: `npm ci` exits 1 with `code EUSAGE`, and `npm audit` exits 1 with `code ENOLOCK`. Any pipeline step that assumes either is available will fail there, and that is a property of the repository rather than a misconfiguration on your side. **Both start working the moment you install**, because `npm install` writes a `package-lock.json` locally — measured on the same manifest, `npm ci` then exits 0 with `added 30 packages` and `npm audit --audit-level=low` exits 0 with `found 0 vulnerabilities`. Read that carefully rather than as reassurance: a green audit after your own install describes a tree *you* resolved on the day you resolved it and that nobody reviewed, which is a weaker statement than the same command against a committed lockfile. It is also why a pipeline can appear to work locally and fail on a clean checkout, and why the lockfile that made it pass should not be committed unreviewed.
 
 **What was verified, and how.** With the 30-package closure installed on Node 24.19.0, `npm audit --audit-level=low` reported **0 vulnerabilities**. That is a point-in-time result for one resolved tree, not a standing guarantee for the tree you will resolve — which is exactly why the procedure below is a per-build obligation and not a one-time check.
+
+**Two packages in that closure clear their advisories with no version margin at all, which is what makes the re-audit a real obligation rather than a formality.** A clean audit here does not mean the tree is comfortably clear; it means the resolved versions happen to be the first releases that are clear:
+
+| Package | Resolved version | Advisory | Fixed in | Margin |
+|---------|------------------|----------|----------|--------|
+| `underscore` | 1.13.8 | CVE-2026-27601, High | **1.13.8** | **none** — the resolved version *is* the fix |
+| `linkify-it` | 5.0.2 | CVE-2026-59887, High | **5.0.2** | **none** — same |
+
+Read that together with the two facts above it: the ranges are floating, and no lockfile is committed. So `npm install` resolving one patch release lower on some future day is enough to turn a green audit red, and nothing in this repository would prevent it or record that it happened. Three things follow, and none of them is alarming on its own:
+
+- **Re-audit on a cadence, not once.** Treat a passing audit as valid for the tree in front of you on the day you resolved it. Re-run it on every build, and additionally on a schedule if a build is infrequent, because an advisory published tomorrow applies to the tree you installed yesterday.
+- **Record what you resolved.** `npm ls --all` output kept with the build is what makes the difference between "we were clear" and "we believe we were clear" — step 3 of the procedure below exists for this.
+- **Nothing in this closure runs when the service runs.** All 30 are `devDependencies` of the documentation generator; `package.json` declares no runtime dependencies and `server.js` imports only `node:` builtins, so no package here is loaded by a process serving requests. That bounds the impact of any of this to the machine that builds documentation — it does not make the re-audit optional, because that machine is a real machine with real credentials nearby, which is what step 1 of the procedure below is about.
 
 **The procedure to follow, given no lockfile:**
 
@@ -409,7 +425,7 @@ Read it left to right through the pipeline: `raw_value` is what you sent, `parse
 
 ## API Documentation
 
-Five endpoints, no more. Every response this service writes is JSON and carries `Content-Type: application/json`, with [one protocol-level exception](#response-headers) that the HTTP layer produces rather than the application.
+Five endpoints, no more. Every response this service *writes* is JSON and carries `Content-Type: application/json`. A small set of responses on this port are written by Node's HTTP parser before the application ever sees the request, and none of those is JSON; they are enumerated, as measured, under [Responses the application does not write](#responses-the-application-does-not-write).
 
 | Endpoint | Method | Request `Content-Type` | Purpose |
 |----------|--------|------------------------|---------|
@@ -438,7 +454,31 @@ Every response written by the application carries these four, on every status co
 
 **Two of those four are additions, and that is stated rather than glossed.** `Content-Type` and `Content-Length` describe the body and are implied by the response contract. `Cache-Control` and `X-Content-Type-Options` are **not named anywhere in the governing specification** — they were added on the security grounds given in the table, and they widen the response surface the specification fixes. They are documented here, in `server.js` `sendJson`, and in the Nginx listing under [TLS termination](#tls-termination) precisely so the addition is visible to whoever owns that contract: keeping them is a deliberate decision to be ratified or reversed by a specification amendment, not an implementation detail. Removing them would reintroduce the two exposures the table describes, so nothing in this repository removes them silently.
 
-**The one response the application does not write.** The service passes one transport setting, `requestTimeout` 30000 ms, and Node derives `headersTimeout` from it, so both read 30000 ms on the created server. Node's HTTP layer enforces them itself, and when either expires it emits a minimal `408 Request Timeout` and closes the socket. That response bypasses `sendJson` entirely, so it is **not JSON, does not carry `Content-Type: application/json`, and does not carry either header above** — and `408` is outside the documented `200`/`400`/`413`/`415`/`500` catalogue. It is reachable only by a client that fails to finish sending its request; see [The timeout interaction to know about](#the-timeout-interaction-to-know-about). Intercepting it would mean abandoning Node's own timeout enforcement and re-implementing it, so the exception is documented instead. This is one of the reasons the headers a deployment relies on should also be asserted at the proxy in front — see [TLS termination](#tls-termination).
+<a id="responses-the-application-does-not-write"></a>
+
+#### Responses the application does not write
+
+Not every response on this port comes from this application. Node's HTTP parser answers some requests itself, before any handler runs, and those responses bypass `sendJson` entirely — so **none of them is JSON, none carries `Content-Type: application/json`, and none carries the two security headers above.** Each row below was measured against the running service over a raw TCP socket, because `curl` cannot emit most of these request shapes:
+
+| # | Trigger | Response, as measured | Code |
+|---|---------|-----------------------|------|
+| 1 | The client does not finish sending its request inside the deadline — a stalled body, or a header block that never terminates. | `HTTP/1.1 408 Request Timeout` + `Connection: close`. **51 bytes**, no body, no `Date`. Observed at 31.26 s, inside the documented `(30 s, 35 s]` window; the full distribution is in [Request limits](#enforcement-granularity-of-the-receiving-half). | `408` — outside the catalogue |
+| 2 | A method token the parser will not accept: an unknown token such as `FROBNICATE`, a lowercase `get`, or a 64-character token. | `HTTP/1.1 400 Bad Request` + `Connection: close`. **47 bytes**, no body, no `Date`. | `400` — in the catalogue, but not the application's `400` shape |
+| 3 | An HTTP/1.1 request with no `Host` header. | `HTTP/1.1 400 Bad Request` + `Connection: close` + `Date` + `Transfer-Encoding: chunked`, then the empty chunk `0\r\n\r\n`. **117 bytes** — the same status as row 2 in a different shape. | `400` — in the catalogue, third shape |
+| 4 | A header block over the runtime's own `http.maxHeaderSize`, which is **16 KiB** on Node.js 24.19.0: one header line of 16 KB or more, or a request target of 64 KB. | `HTTP/1.1 431 Request Header Fields Too Large` + `Connection: close`. **67 bytes**, no body. Measured `200` at 8 KB and `431` at every size from 16 KB through 64 KB. | **`431` — outside the catalogue** |
+| 5 | A header block *far* over that limit — 80 KB and beyond. | **Non-deterministic**, and stated that way because it measures that way: the `431` is written, but its delivery races the socket teardown while the rest of the request sits unread. Repeated trials at 100 KB delivered it 5 times out of 6; at 512 KB the split moved between runs, 2 of 4 and then 1 of 4. Every other attempt read **zero bytes** — connection gone, nothing to parse. Depend on neither outcome. | `431`, or no response |
+
+Three consequences worth planning for rather than discovering:
+
+- **`431` is not in the application's status catalogue, so a monitoring rule derived from that catalogue will not expect it.** The five codes in [HTTP status codes](#http-status-codes) are frozen by the governing specification and describe what a *matched endpoint* returns. `408` and `431` come from the runtime beneath it. Allow for both — and for row 5's empty response — in any alert that treats an unfamiliar status as an incident.
+- **Two of these are a `400` that does not look like the application's `400`.** Rows 2 and 3 carry no JSON body, so a client that parses every `400` as `{"message": …}` fails on them. They are only reachable by a malformed request, but a misbehaving client or an intermediary is exactly what produces one.
+- **This process cannot put the two security headers on any of them**, because none reaches `sendJson`. The proxy in front is the only component positioned to, which is why the listing under [TLS termination](#tls-termination) uses `add_header … always` rather than a plain `add_header`.
+
+**Why none of these is intercepted.** Rows 1 and 4 exist because the runtime enforces `requestTimeout` and `maxHeaderSize` itself — the service passes one transport setting, `requestTimeout` 30000 ms, and Node derives `headersTimeout` from it, so both read 30000 ms on the created server. Rows 2 and 3 are rejected by the parser before a request object exists at all, so there is nothing for a handler to be called with. Taking any of them over would mean re-implementing message framing and timeout enforcement in application code, replacing a runtime-maintained guarantee with a hand-rolled one for the sake of the response format on requests that were never well formed. They are documented instead.
+
+One neighbouring parser behaviour, recorded because it is the sort of thing a proxy chain cares about: a request carrying **two `Host` headers** is *not* rejected — it answers `200` with the complete application header set. Nothing here reads `Host` (routing compares the method and the raw path, nothing else), so the duplicate has no effect on this service. It matters only if something upstream of this process routes on it.
+
+*Source: `server.js` `startServer`, `sendJson`. Every figure above is a raw-socket measurement against the running service on Node.js 24.19.0, byte counts included.*
 
 ### Request lifecycle
 
@@ -735,6 +775,8 @@ Response keys are snake_case. They are the specification's own key names and are
 
 *Source: Technical Specification §2.1 F-006, F-007, and F-008 output schemas; F-007 restated as the common provider contract at §6.3.4.5.*
 
+`raw_value` and `street_norm` carry caller-supplied text through unchanged — the first verbatim, the second upper-cased — which is what the schema requires and what makes them the two fields to handle deliberately if a response is ever written into a spreadsheet. See [If you export results to a spreadsheet](#if-you-export-results-to-a-spreadsheet).
+
 **The composed single-address result**
 
 The specification names this result at §6.3.3.2 without enumerating its members, so its composition is an inference and is stated plainly here: the two F-008 identity keys are lifted to the top level, and each stage's output is nested under its own member so that every nested object matches its pinned schema exactly.
@@ -776,6 +818,8 @@ Seven `error_type` tokens, and only these seven. They classify what a *stage* re
 
 *Source: Technical Specification §2.1 F-008 Error Types.*
 
+<a id="http-status-codes"></a>
+
 ### HTTP status codes
 
 | Status | When |
@@ -787,6 +831,16 @@ Seven `error_type` tokens, and only these seven. They classify what a *stage* re
 | `500` | An unexpected internal failure, or a readiness probe reporting `not_ready`. The body is a generic message; internal detail is never returned to the client. |
 
 *Source: Technical Specification §6.3.3.4.*
+
+**These five are the endpoints' codes. They are not the complete set a deployment can emit.** The table above is frozen by the specification and describes outcomes of a *matched* endpoint. Two more codes reach clients on this port without any endpoint being involved, and a monitoring allowlist built from the five above will not recognize either:
+
+| Code | Origin | Reachable by |
+|------|--------|--------------|
+| `404 Not Found` | This service's router, before any endpoint | A request whose method and path match no documented pair — see immediately below |
+| `408 Request Timeout` | Node's HTTP layer, before any handler | A client that does not finish sending its request inside the deadline |
+| `431 Request Header Fields Too Large` | Node's HTTP parser, before any handler | A header block over the runtime's 16 KiB `maxHeaderSize` — one long header line, or a very long request target |
+
+`404` is this service's own and is described below. `408` and `431` are the runtime's: they carry no JSON body and none of the four response headers, and at header sizes far beyond the limit a client may receive **no response at all**. All three, with their measured byte counts, are in [Responses the application does not write](#responses-the-application-does-not-write). Nothing in this service produces `431`, and nothing in it can suppress one.
 
 **`404` is separate, and it belongs to routing.** The five codes above describe outcomes of an endpoint that *matched*. A request that matches no method-and-path pair never reaches an endpoint, and is answered at the router boundary with `404`:
 
@@ -905,8 +959,8 @@ At 5000 ms the bound is 30 seconds plus at most one tick, so the guarantee is **
 
 Every run answered `408 Request Timeout` with `Connection: close`, closed cleanly with no socket error, and `/health` answered `200` immediately afterwards. Cross-checked on Node.js 22.23.2: **30.05 s** and **32.55 s** — the behaviour is the runtime's, not a version artefact, in both directions.
 
-So plan for **30–35 seconds** of socket holding time for a stalled sender rather than 30 exactly. A sweep cannot be exact, and a per-socket timer accurate to the millisecond would mean re-implementing enforcement the runtime already maintains. Everything other than these two settings is left at Node's default, so no limit this documentation does not state is in force.
-Source: `server.js` `startServer`, `TIMEOUT_SWEEP_INTERVAL_MS`
+So plan for **30–35 seconds** of socket holding time for a stalled sender rather than 30 exactly. A sweep cannot be exact, and a per-socket timer accurate to the millisecond would mean re-implementing enforcement the runtime already maintains. Everything other than these two settings is left at Node's default, so this service configures no limit beyond the ones documented here — but the runtime's own defaults still apply beneath it, and one of them is observable from outside: `http.maxHeaderSize` is 16 KiB, and a header block over it is answered by the parser with `431 Request Header Fields Too Large` before any handler runs. That is a limit on the request's *headers*, not on its body, and it is the only default that produces a status this service never writes; see [Responses the application does not write](#responses-the-application-does-not-write).
+Source: `server.js` `startServer`, `TIMEOUT_SWEEP_INTERVAL_MS`; `http.maxHeaderSize` read from the running runtime
 
 ```bash
 curl -s -i -X POST http://localhost:8000/api/address -H 'Content-Type: text/plain' -d 'x' | head -n 1
@@ -994,6 +1048,45 @@ Splitting the **raw line** on commas returns four fields. They look right and th
 The street now begins with a quote character and the ZIP ends with one, so the ZIP fails `^\d{5}(-\d{4})?$` for **every one of the 50 records** — and nothing in the shape of the output announces the mistake. Tracking quote state instead consumes the quotes as delimiters and recovers the field whole, which leaves the comma split to `parseAddress`, where the commas are data rather than structure.
 
 *Source: `geoaddress-50-csv.csv`:L2; the failure was reproduced byte for byte rather than described from memory.*
+
+<a id="if-you-export-results-to-a-spreadsheet"></a>
+
+### If you export results to a spreadsheet
+
+This service is not a formula sink and cannot be one: every response it writes is JSON, and JSON has no formula semantics — a leading `=` is a character in a string and nothing else. The hazard is one layer out, in whatever *you* do with the response, and it is worth stating because the natural thing to do with geocoded addresses is put them in a spreadsheet.
+
+Two response fields carry caller-supplied text through unchanged: `raw_value`, which is the submitted value verbatim, and `street_norm`, which is that value upper-cased. Neither is escaped for a spreadsheet, because escaping them would corrupt them for every other consumer. A value beginning with `=`, `+`, `-`, `@`, tab, or carriage return is treated by Excel, LibreOffice Calc, and Google Sheets as a formula when a CSV is *opened* rather than imported as text — which is how CSV injection works, and it needs no cooperation from this service at all.
+
+Executed against the running service. The input is a two-row CSV, CRLF-terminated like the bundled dataset, whose first record's street begins with `=` and whose second begins with `+`:
+
+```text
+address
+"=cmd|' /C calc'!A0 ,Mansfield,OH, 44907"
+"+2763 Bell Rd ,Mansfield,OH, 44904-9759"
+```
+
+```bash
+curl -s -X POST http://localhost:8000/api/upload -F 'file=@formula.csv;type=text/csv'
+```
+
+Real response body — all 1171 bytes, on one line, exactly as it arrives on the wire:
+
+```json
+{"total":2,"succeeded":1,"failed":1,"results":[{"row_index":0,"raw_value":"=cmd|' /C calc'!A0 ,Mansfield,OH, 44907","parsed":{"street":"=cmd|' /C calc'!A0","city":"Mansfield","state":"OH","zip":"44907"},"normalized":{"street_norm":"=CMD|' /C CALC'!A0","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44907","zip4":null},"geocode":null,"errors":[{"row_index":0,"raw_value":"=cmd|' /C calc'!A0 ,Mansfield,OH, 44907","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]},{"row_index":1,"raw_value":"+2763 Bell Rd ,Mansfield,OH, 44904-9759","parsed":{"street":"+2763 Bell Rd","city":"Mansfield","state":"OH","zip":"44904-9759"},"normalized":{"street_norm":"+2763 BELL RD","city_norm":"MANSFIELD","state_norm":"OH","zip5":"44904","zip4":"9759"},"geocode":{"latitude":40.712957218126,"longitude":-82.613242271636,"provider":"census","confidence":null,"match_type":"unknown"},"errors":[]}],"errors":[{"row_index":0,"raw_value":"=cmd|' /C calc'!A0 ,Mansfield,OH, 44907","error_type":"geocoding_no_match","message":"No provider matched the address. Providers attempted: census.","stage":"geocoding"}]}
+```
+
+Both payloads survive in `raw_value` and `street_norm` exactly as sent — `=cmd|' /C calc'!A0` and `=CMD|' /C CALC'!A0` on the first row, `+2763 Bell Rd` and `+2763 BELL RD` on the second. That is correct behaviour, and precisely why the next step is yours. Nothing else about the rows is unusual: the first reported a `geocoding_no_match` because that street does not exist, and the second geocoded normally.
+
+If you write these values into a CSV, XLSX, or clipboard payload that a spreadsheet may open:
+
+| Do | Instead of |
+|----|-----------|
+| Import as text — an explicit import with every column typed as text, rather than double-clicking the file | Relying on the default open behaviour, which evaluates formulas |
+| Write XLSX with a library that sets cell types explicitly, so a string is stored as a string | Writing CSV and letting the application guess |
+| Prefix a leading `=`, `+`, `-`, `@`, tab, or CR with a single quote, or wrap the value, at the point of export | Sanitizing upstream, which would make `raw_value` no longer the raw value |
+| Keep the JSON as the system of record and treat the spreadsheet as a view | Round-tripping data back out of a spreadsheet that may have evaluated it |
+
+*Source: measured against the running service; `server.js` `createError`, `normalizeAddress`. The service performs no spreadsheet-oriented escaping by design — see [Limitations and Out of Scope](#limitations-and-out-of-scope).*
 
 ---
 
@@ -1397,6 +1490,8 @@ Captured with `GEOCODING_PROVIDER=census` against an address that does not exist
 
 ## Deployment
 
+<a id="local-operation"></a>
+
 ### Local operation
 
 ```bash
@@ -1409,6 +1504,19 @@ npm start
 ```bash
 curl -s http://localhost:8000/health
 ```
+
+**`localhost` is how you reach it, not a limit on who can.** The process binds every interface — `server.listen(PORT)` is called with no host argument, so the listener comes up on the wildcard address in both families, and the same `/health` request answers `200` on any address the machine holds:
+
+```bash
+netstat -an | grep ':8000' | grep LISTENING
+```
+
+```text
+  TCP    0.0.0.0:8000           0.0.0.0:0              LISTENING
+  TCP    [::]:8000              [::]:0                 LISTENING
+```
+
+Two listeners, one per address family, both wildcard. On a laptop behind a firewall that is unremarkable. On a shared build host, a bastion, a container with a published port, or a VM with a public interface it is not, because this service has no authentication and no rate limiting to fall back on ([Limitations and Out of Scope](#limitations-and-out-of-scope)). Before running it anywhere but your own machine, read [Mandatory edge controls](#mandatory-edge-controls) — row 9 is this exact fact and what to do about it.
 
 The service is a single process with no business or persisted state. Stopping it loses nothing, because nothing is persisted between requests.
 
@@ -1443,6 +1551,10 @@ COPY package.json ./
 COPY server.js ./
 COPY geoaddress-50-csv.csv ./
 
+# EXPOSE is documentation for whoever runs the image - it declares the port and
+# restricts nothing. The service restricts nothing either: it binds every
+# interface (see "Mandatory edge controls", row 9), so how you publish this port
+# is the control. Publish it to loopback unless something in front needs it.
 ENV PORT=8000
 EXPOSE 8000
 
@@ -1451,6 +1563,15 @@ USER node
 
 CMD ["node", "server.js"]
 ```
+
+Run it with the port published only where it is needed, because `-p 8000:8000` binds the host side on every interface too:
+
+```bash
+docker run --rm -p 127.0.0.1:8000:8000 -e GEOCODING_PROVIDER=census \
+  "${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPOSITORY}/${IMAGE_NAME}:${TAG}"
+```
+
+`-p 127.0.0.1:8000:8000` is the container-level form of row 9: it makes the published port reachable from the host's loopback only, which is exactly what a reverse proxy on the same host needs and nothing more. Widen it deliberately — to a specific interface, or with a firewall rule admitting a specific source — rather than by leaving the host side wildcard.
 
 #### Pinning and refreshing the base image
 
@@ -1521,6 +1642,8 @@ gcloud run deploy "${SERVICE_NAME}" \
 
 **`--no-allow-unauthenticated` is a requirement, not a hardening suggestion** — see [Mandatory edge controls](#mandatory-edge-controls) immediately below. The command above sets `GEOCODING_PROVIDER=census` deliberately; do not substitute `fallback` or `nominatim` without first reading [Running the `nominatim` provider](#running-the-nominatim-provider).
 
+**Where the bind scope matters, and where it does not.** The process listens on every interface inside its container (row 9 of [Mandatory edge controls](#mandatory-edge-controls)). On Cloud Run that container is not routable except through the platform's own front end, so the reachable surface is what the platform's authentication and ingress settings say it is — `--no-allow-unauthenticated` plus an `--ingress` setting narrower than `all` if the service should not be callable from the internet at all. The bind scope becomes yours to handle the moment you run this image anywhere else: on a VM, in Kubernetes with a `hostPort`, in Docker Compose, or beside a proxy on the same host. Do not carry the platform's convenience over to those, because none of them provides it.
+
 Provider credentials belong in the platform's secret manager, referenced as environment variables. Do not bake `GOOGLE_MAPS_API_KEY` or the SmartyStreets pair into the image; an image is copied and shared far more freely than a secret should be.
 
 *Source: Technical Specification §8.1.1.1.*
@@ -1533,7 +1656,11 @@ Provider credentials belong in the platform's secret manager, referenced as envi
 
 The reason is structural rather than incidental. Authentication and rate limiting are excluded from this service's scope by its governing specification (see [Limitations and Out of Scope](#limitations-and-out-of-scope)), so **the service contains none and will never contain any** — no API key check, no per-client throttle, no per-caller budget. Every one of the five endpoints answers anyone who can reach the port. The in-process limits the service *does* have — 1000 addresses, 1000 CSV data rows, a 30-second request deadline — bound the *work* one request may ask for; they are not abuse control and cannot be pressed into that role. There is deliberately no socket cap and no body-size limit, because the specification states neither, so nothing in this process bounds how many connections a caller opens or how many bytes one request carries. Concretely, an unauthenticated caller can open connections until the memory envelope is exhausted, a single large request costs roughly **12 × its payload in peak memory** and produces a response roughly 3 × its payload (see [Resource envelope](#resource-envelope)), and with the `fallback` chain one batch can issue up to 7000 upstream provider calls (see [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs)). Nothing in this codebase stands between that caller and your provider bill.
 
-The controls therefore have to live at the edge — Cloud Run, a load balancer, or the reverse proxy in [TLS termination](#tls-termination):
+**And the process accepts connections on every interface, which is what makes the rows below load-bearing rather than precautionary.** `startServer` calls `server.listen(PORT)` with no host argument, so Node binds the wildcard address. Measured on the running service: `netstat -ano` reports **both** `0.0.0.0:<PORT>` and `[::]:<PORT>` as `LISTENING`, `Get-NetTCPConnection` gives the listener's `LocalAddress` as `::`, and `GET /health` answered `200 {"status":"ok"}` on `127.0.0.1`, on `[::1]`, and on **every one of the host's non-loopback addresses**. Nothing in this repository narrows that, and nothing here should be added to narrow it: the specification names `PORT` and no bind-address key, so introducing one would extend a configuration contract this project does not own (see [Configuration Reference](#configuration-reference)). **Restricting reachability is therefore an operator action rather than a code setting, and it is row 9 below.**
+
+The consequence is worth stating in one sentence, because it is the thing this section is easiest to read past: a reverse proxy in front does not take the service's own port off the network — it sits *beside* it. The `proxy_pass http://127.0.0.1:8000` in [TLS termination](#tls-termination) says where the proxy sends traffic; it says nothing about what the service will accept from elsewhere, and by default the service accepts from everywhere.
+
+The controls therefore have to live at the edge — Cloud Run, a load balancer, or the reverse proxy in [TLS termination](#tls-termination) — with row 9 being what forces traffic through that edge in the first place:
 
 | # | Control | Required when | Why this specific control |
 |---|---------|---------------|---------------------------|
@@ -1545,10 +1672,11 @@ The controls therefore have to live at the edge — Cloud Run, a load balancer, 
 | 6 | **Restrict the Google key to the Geocoding API only**, in the Google Cloud console. | Whenever `google` is reachable — including via `fallback`. | An unrestricted key is usable against every API in the project, so a leak is not scoped to geocoding. Google's own guidance is explicit that unrestricted keys can incur charges. |
 | 7 | **Restrict the Google key by IP/CIDR** to the service's egress addresses, which requires **stable egress** — on Cloud Run, a VPC connector or Direct VPC egress with Cloud NAT. | Whenever `google` is reachable. | An IP restriction is what makes a leaked key useless to anyone else. It only holds if your egress addresses are stable, which by default on a serverless platform they are not — so the egress configuration is part of the control, not a prerequisite for it. |
 | 8 | **Provider quota caps plus budget alerts and monitoring** on the upstream account. | Whenever a **metered** provider is reachable — `google` or `smartystreets`, including via `fallback`. | This is the only control that bounds financial loss. Given the 7000-call ceiling per batch and no authentication in the service, a quota cap is the difference between a rejected request and an unbounded invoice. Alerting matters as much as the cap: Google explicitly warns that authentication is required for client access to proxy servers, and a proxy in front of a metered API is exactly what this service is. |
+| 9 | **Restrict who can reach the service port**, because the process itself restricts nobody. Pick whichever applies to how you run it: a host firewall admitting only the proxy or load balancer; a loopback-only container publish, `docker run -p 127.0.0.1:8000:8000`; a private network or VPC with no route from the internet; or the platform's own ingress setting. | **Always.** | `server.listen(PORT)` passes no host, so the socket accepts on `0.0.0.0` and `[::]` — measured above. Rows 1 through 5 are enforced by whatever sits in the request path, and a caller who connects to the service port directly is not in that path, so they meet **none** of them: no authentication, no quota, no body-size cap, no concurrency limit, no breaker. This row is what makes the request path the only path. Two ways it is commonly missed: publishing a container port as `-p 8000:8000` binds it on every interface of the *host* as well, which is the same omission one layer out; and running the proxy on the same host as the service leaves the service's port reachable beside it unless a firewall rule says otherwise. |
 
-**A note on where this leaves you if you skip row 1.** Rows 2 through 8 are still worth having, but per-IP quotas are trivially evaded and a budget alert tells you about the loss after it happens. Authenticated access is the control the others depend on; the rest are depth behind it.
+**A note on where this leaves you if you skip row 1.** Rows 2 through 9 are still worth having, but per-IP quotas are trivially evaded and a budget alert tells you about the loss after it happens. Authenticated access is the control the others depend on; the rest are depth behind it — except row 9, which is not depth behind anything. It is the precondition that puts callers in front of rows 1 through 5 at all, so skipping *it* does not weaken the others, it bypasses them.
 
-Source: `server.js` `MAX_BATCH_ADDRESSES`, `MAX_CSV_ROWS`, `PROVIDER_FALLBACK_CHAIN`. Response-amplification and call-ceiling figures are the measured ones in [Resource envelope](#resource-envelope) and [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs).
+Source: `server.js` `startServer`, `MAX_BATCH_ADDRESSES`, `MAX_CSV_ROWS`, `PROVIDER_FALLBACK_CHAIN`. The bind scope is measured, not inferred: `netstat -ano`, `Get-NetTCPConnection -State Listen`, and a `GET /health` against each of the host's addresses, all against the running service. Response-amplification and call-ceiling figures are the measured ones in [Resource envelope](#resource-envelope) and [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs).
 
 <a id="tls-termination"></a>
 
@@ -1581,6 +1709,10 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     location / {
+        # Where the proxy SENDS traffic. It is not where the service listens:
+        # the service binds every interface, so port 8000 stays reachable
+        # beside this proxy until a firewall rule or a loopback-only container
+        # publish says otherwise. See "Mandatory edge controls", row 9.
         proxy_pass         http://127.0.0.1:8000;
         proxy_set_header   Host $host;
         proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -1596,9 +1728,10 @@ server {
 
         # The service already sets both of these on every response it writes
         # itself. They are repeated here to cover the responses it does NOT
-        # write: nginx's own error pages, and the protocol-level 408 Node can
-        # emit before any handler runs. `always` is required - without it
-        # add_header applies only to 2xx/3xx and skips exactly those cases.
+        # write: nginx's own error pages, and the parser-level 408, 400 and 431
+        # Node can emit before any handler runs - see "Responses the application
+        # does not write". `always` is required - without it add_header applies
+        # only to 2xx/3xx and skips exactly those cases.
         add_header Cache-Control "no-store" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
@@ -1606,6 +1739,8 @@ server {
 ```
 
 The service imposes no body-size limit of its own, so whatever `client_max_body_size` your proxy applies is the effective one — and a proxy refusal arrives as that proxy's error page rather than as this service's JSON. Set it to fit the batch sizes your callers send.
+
+**This listing terminates TLS; it does not take the service off the network.** Every control in it — the body-size cap, the header assertions, the timeouts, and TLS itself — applies to traffic that arrives *through* it. The service continues to accept connections on `0.0.0.0:8000` and `[::]:8000` at the same time, so on this topology a caller who reaches port 8000 directly gets a plaintext, unauthenticated, uncapped path to the API. Pair the listing with row 9 of [Mandatory edge controls](#mandatory-edge-controls) — a firewall rule admitting only this proxy, or a loopback-only container publish — or the block above is a second door rather than the only one.
 
 Three things about that listing worth stating rather than leaving to be inferred:
 
@@ -1617,7 +1752,7 @@ Three things about that listing worth stating rather than leaving to be inferred
 
   Use `-i` with a `GET`, not `-I`. `-I` sends a `HEAD` request, and this service routes `GET` and `POST` only — a `HEAD` is an unmatched route and answers `404` by design, which makes it a confusing thing to read a header set from even though `always` does apply the headers to it.
 - **Do not enable HSTS until HTTPS is genuinely universal for the hostname.** `max-age=31536000` instructs browsers to refuse plaintext for a year, and it is not quickly reversible. If any route on this hostname still needs to answer over HTTP, ship without HSTS first, complete the migration, then add it. Consider a short `max-age` during the transition.
-- **The two application headers are duplicated on purpose, and that duplication is the point.** `sendJson` sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` on every response the application produces (see [Response headers](#response-headers)). It cannot set them on responses that never reach the application — Node's own `requestTimeout` `408`, or an nginx error page. The proxy is the only component positioned to cover those, which is why this is a **deployment obligation and not belt-and-braces**. If a header is required by policy on 100% of responses, it has to be applied here.
+- **The two application headers are duplicated on purpose, and that duplication is the point.** `sendJson` sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` on every response the application produces (see [Response headers](#response-headers)). It cannot set them on responses that never reach the application, and there are more of those than the timeout: Node's `408`, its `400` on an unparseable method token, its `400` on a missing `Host`, its `431` on an oversized header block — all enumerated with measurements in [Responses the application does not write](#responses-the-application-does-not-write) — plus nginx's own error pages. The proxy is the only component positioned to cover any of them, which is why this is a **deployment obligation and not belt-and-braces**. If a header is required by policy on 100% of responses, it has to be applied here. One case even the proxy cannot cover: at header sizes far beyond the limit the client may receive nothing at all, and a response that is never written cannot be decorated.
 
 CSP and frame-ancestors headers are deliberately **not** in the listing. Every route this proxy fronts returns `application/json` and none is a document a browser renders, so those headers would be inert. They do become relevant for the generated HTML in `docs/api/` — but that is a separate artifact with a separate policy, and [Generating API Documentation](#generating-api-documentation) explains why it should not be served from a public origin at all.
 
@@ -1932,13 +2067,16 @@ The message is deliberately terse — provider response text is never echoed int
 | Nothing printed after `npm start`, and no visible sign of life | Expected. The service writes nothing to standard output. | `curl -s -i http://localhost:8000/health` |
 | `404` on a request you believe is right | Method and path must both match. `GET /api/address` is unmatched; the endpoint is `POST`. | Check the method against the endpoint table. |
 | `415` with `Content-Type must be application/json` | The header is missing or wrong | Add `-H 'Content-Type: application/json'`. |
+| `400` with `Request body is not valid JSON.` on a body you are sure is valid JSON | A **UTF-8 byte-order mark** at the front of the body is the usual answer, and the message does not call it out because the parser sees only that byte 1 is not `{`. JSON is defined as UTF-8 *without* a BOM, so `EF BB BF` before the opening brace is not valid JSON and is correctly rejected. Windows editors and PowerShell's default `Set-Content`/`Out-File` add one; so does saving as "UTF-8 with BOM" | Check for it before guessing — `head -c 3 body.json \| xxd` prints `00000000: efbb bf` when the BOM is there and the first three characters of your JSON when it is not. Then write the file without one: your editor's "UTF-8" rather than "UTF-8 with BOM"; on PowerShell 7, `Set-Content -Encoding utf8NoBOM`; on Windows PowerShell 5.1, which has no BOM-less UTF-8 option on `Set-Content`, `[System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding $false))`. Both checks and the 5.1 form were run against this service. The same message also covers ordinary malformed JSON — a trailing comma, single quotes, an unquoted key — so rule the BOM out first, then re-validate the text |
 | `415` on an upload naming your file | The file part is not a CSV | Send a `.csv` filename, or set the part type: `-F 'file=@data.csv;type=text/csv'`. |
 | `413` on a batch you consider small | More than 1000 items, or an upload of more than 1000 data rows. Size in bytes is never the cause — there is no byte limit | Split the request. The message says which limit was hit and, where it can, the exact count. |
 | `EBADENGINE` during `npm install` | Node.js older than 24 | Install Node.js 24.19.0 or newer; see [Prerequisites](#prerequisites). |
 | Every ZIP fails with `invalid_zip` when reading a CSV yourself | A naive comma split left a quote character on the value | Use an RFC 4180 parser. The failure is worked through in [Data Contract](#data-contract). |
 | `/ready` returns `500` while `/health` returns `200` | Configuration problem, not a process problem: `GEOCODING_PROVIDER` unset or unknown, unreadable dataset, or no provider in the resolved chain holding the credential it needs | The `message` names the cause. `"provider":null` means the variable is unset; `"provider":"invalid"` means it holds something outside the five accepted values, and the value itself is not echoed back. |
 | `/ready` says `ready` but every address returns `geocoding_error` | The probe checks configuration, not connectivity, so this is the failure it deliberately cannot catch: the provider host is unreachable from this instance — no DNS, an egress policy that blocks it, or a missing private route. | Read the `message` on the error: `Every provider failed (<provider>: transport_failure)` or `(<provider>: timeout)` points at the network path rather than at the configuration. Resolve the host from inside the container — `getent hosts nominatim.openstreetmap.org` — then check the egress rules and any DNS policy. Selecting a different provider is the immediate workaround. |
-| A request returns nothing at all and the connection closes | The client disconnected before the response was written, so the service deliberately wrote nothing — there was no longer anywhere to write it. Provider work stops at the same moment. | Check the calling side's own timeout. If it is below 30 seconds, it will abandon requests this service would have answered. |
+| `431 Request Header Fields Too Large`, a status this document's endpoint catalogue does not list | The request's header block exceeded the runtime's 16 KiB `maxHeaderSize` — one long header line, or a very long request target. Node's parser answers it; nothing in this service produces or can suppress it | Shorten the headers or move the data into the body. A long query string is the usual cause; every endpoint here takes its input in the body instead. See [Responses the application does not write](#responses-the-application-does-not-write) |
+| `400 Bad Request` with **no JSON body**, and none of the four response headers | Not the application's `400`. Node's parser rejected the message before any handler ran — an unacceptable method token (including a lowercase `get`), or an HTTP/1.1 request with no `Host` header | Fix the request line or add `Host`. Distinguish the two `400`s by the body: the application's always carries `{"message": …}`, the parser's carries nothing |
+| A request returns nothing at all and the connection closes | Two different causes. Usually the client disconnected before the response was written, so the service deliberately wrote nothing — there was no longer anywhere to write it, and provider work stopped at the same moment. The other cause is a header block far over the 16 KiB limit: the `431` is written but races the socket teardown, and measured across repeated trials it sometimes loses | Check the calling side's own timeout — if it is below 30 seconds it will abandon requests this service would have answered. If the request carried an unusually large header or target, treat it as the `431` row above |
 | A large batch returns with deadline errors on later rows | Expected. Addresses are processed sequentially and the end-to-end deadline is 30 seconds. | Split the batch. Earlier rows keep their results and `total` still matches what you sent. |
 | A batch is slower than expected | One provider round trip per address, sequentially | See [Performance Characteristics](#performance-characteristics). Split the batch so it finishes inside the 30-second deadline. Adding instances raises total throughput, but note the Nominatim caveat in [Running the `nominatim` provider](#running-the-nominatim-provider). |
 
@@ -1988,7 +2126,7 @@ Two known limits of the generated copy, both consequences of the default JSDoc t
 - **Relative links do not open on the generated page.** This document's relative links — `server.js`, `geoaddress-50-csv.csv`, `package.json`, `jsdoc.json`, `.env.example`, and the `docs/api/…` links in the [Code Walkthrough](#code-walkthrough) — are written relative to the **repository root**, which is where the README lives. Rendered into `docs/api/index.html` they resolve relative to `docs/api/` instead, so `server.js` becomes `docs/api/server.js` and 404s. Read the repository copy to follow the source links. For the two generated pages there is a direct substitution instead of a dead end, because they are siblings of the home page there: use `module-server.html#~<symbol>` and `server.js.html`, or the sidebar.
 - **Backticks inside JSDoc comments render literally.** On `docs/api/module-server.html` they appear as backtick characters rather than as inline code, because no Markdown plugin is configured — `jsdoc.json` is kept to the minimum key set. The text is unaffected; only its styling is.
 
-**In-document cross-references, by contrast, do work on the generated page** — a point worth stating because the mechanism is not obvious and is easy to break. The default template's Markdown renderer emits **no** heading identifiers of its own: every generated heading is a bare `<h2>` or `<h3>`. What makes `#setup-instructions` resolve is that this document writes its own `<a id="setup-instructions"></a>` immediately above the heading, and those literal anchors survive rendering. All 45 fragment targets in this document have one, verified against a fresh build, and they scroll in the browser. The consequence for anyone editing this file: **a new cross-reference needs a new anchor beside its heading.** A GitHub-style slug alone will jump on GitHub and do nothing here, silently.
+**In-document cross-references, by contrast, do work on the generated page** — a point worth stating because the mechanism is not obvious and is easy to break. The default template's Markdown renderer emits **no** heading identifiers of its own: every generated heading is a bare `<h2>` or `<h3>`. What makes `#setup-instructions` resolve is that this document writes its own `<a id="setup-instructions"></a>` immediately above the heading, and those literal anchors survive rendering. All 49 fragment targets in this document have one, verified against a fresh build, and they scroll in the browser. The consequence for anyone editing this file: **a new cross-reference needs a new anchor beside its heading.** A GitHub-style slug alone will jump on GitHub and do nothing here, silently.
 
 A third limit runs the other way, affecting the repository copy rather than the generated one. The eight `docs/api/…` links in this document have no target until `npm run docs` has produced the tree, and because `docs/api/` is git-ignored they never resolve on GitHub at all. A link checker run from the repository root reports exactly those eight and nothing else on a fresh clone:
 

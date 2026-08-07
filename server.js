@@ -1373,22 +1373,61 @@ function classifyGoogleStatus(status) {
  * `error` event, and a caller who needs to know listens for it, and for `'listening'` to
  * learn that binding succeeded.
  *
- * **The one response this service does not author.** When `requestTimeout` expires - or
- * the `headersTimeout` Node derives from it - Node's HTTP layer writes a minimal
- * `408 Request Timeout`
- * of its own and closes the socket. That response never reaches {@link routeRequest}
- * or {@link sendJson}, so three things documented elsewhere do not hold for it: it is
- * not JSON, it does not carry `Content-Type: application/json`, and it does not carry
- * the `Cache-Control` and `X-Content-Type-Options` headers `sendJson` sets. `408` is
- * also outside the specification's 200/400/413/415/500 catalogue.
+ * **The socket accepts on every interface, and narrowing that is a deployment control
+ * rather than a code setting.** `listen()` is called with the port alone and no host
+ * argument, so Node binds the wildcard address in both families. Measured on a running
+ * instance: `netstat -an` reports `0.0.0.0:<PORT>` and `[::]:<PORT>` LISTENING, and
+ * `/health` answers 200 on loopback and on every non-loopback address the host holds.
+ * No bind address is read here on purpose - `PORT` is the only network configuration key
+ * the governing specification defines, so a `HOST` or `BIND_ADDRESS` variable would be a
+ * key this service invented rather than one it implements. Restricting reachability
+ * therefore belongs to the deployment: a host firewall admitting only the proxy, a
+ * loopback-only container publish (`docker run -p 127.0.0.1:8000:8000`), a private
+ * network, or the platform's own ingress setting. README.md states it as a required
+ * operator action under "Mandatory edge controls", row 9. Note in particular that a
+ * reverse proxy in front does not take this port off the network - it sits beside it, so
+ * a caller who connects here directly meets none of the edge controls.
+ *
+ * **The responses this service does not author.** Node's HTTP parser answers some
+ * requests itself, before any handler runs. None of those reaches {@link routeRequest}
+ * or {@link sendJson}, so three things documented elsewhere do not hold for any of
+ * them: they are not JSON, they do not carry `Content-Type: application/json`, and they
+ * do not carry the `Cache-Control` and `X-Content-Type-Options` headers `sendJson` sets.
+ * Measured against the running service over a raw socket, byte counts included:
+ *
+ * - `408 Request Timeout` + `Connection: close`, 51 bytes - when `requestTimeout`
+ *   expires, or the `headersTimeout` Node derives from it. Outside the specification's
+ *   200/400/413/415/500 catalogue.
+ * - `400 Bad Request` + `Connection: close`, 47 bytes, no body and no `Date` - a method
+ *   token the parser will not accept: an unknown token, a lowercase `get`, or a
+ *   64-character token.
+ * - `400 Bad Request` + `Connection: close` + `Date` + `Transfer-Encoding: chunked` and
+ *   an empty chunk, 117 bytes - an HTTP/1.1 request with no `Host` header. The same
+ *   status as the previous entry in a different shape.
+ * - `431 Request Header Fields Too Large` + `Connection: close`, 67 bytes - a header
+ *   block over the runtime's own `http.maxHeaderSize`, 16 KiB on Node.js 24.19.0.
+ *   Measured 200 at 8 KB and 431 from 16 KB through 64 KB. Also outside the catalogue,
+ *   and nothing here produces or suppresses it.
+ * - Nothing at all - at header sizes far beyond that limit the 431 is written but races
+ *   the socket teardown, so the outcome is non-deterministic. Repeated trials delivered
+ *   it 5 of 6 times at 100 KB, and at 512 KB the split moved between runs (2 of 4, then
+ *   1 of 4); every other attempt read zero bytes.
  *
  * This is a deliberate trade rather than an oversight. The alternative is to abandon
- * Node's own timeout enforcement and re-implement it per socket, which would replace a
- * runtime-maintained guarantee with a hand-rolled one for the sake of the response
- * format on a request the client failed to finish sending. The exception is therefore
- * documented, and it is one of the reasons the security headers a deployment depends
- * on belong at the TLS or authenticating proxy in front of this process as well as
- * here - a proxy asserts them on every byte that leaves the edge, including this one.
+ * Node's own timeout and header-size enforcement and re-implement both per socket -
+ * and, for the two 400s, to intercept messages the parser rejects before a request
+ * object exists - which would replace runtime-maintained guarantees with hand-rolled
+ * ones for the sake of the response format on requests that were never well formed.
+ * The exceptions are therefore documented, and they are one of the reasons the security
+ * headers a deployment depends on belong at the TLS or authenticating proxy in front of
+ * this process as well as here - a proxy asserts them on every byte that leaves the
+ * edge, including these. README.md carries the full table under "Responses the
+ * application does not write".
+ *
+ * One neighbouring parser behaviour, for anyone reading this alongside a proxy chain: a
+ * request carrying two `Host` headers is *not* rejected - it answers 200 with the full
+ * header set. Nothing here reads `Host`; {@link routeRequest} compares the method and
+ * the raw path only.
  *
  * @param {number} [port] - Port to bind. Falls back to the `PORT` environment
  * variable and then to 8000.
@@ -1458,6 +1497,13 @@ function startServer(port) {
     }
   );
 
+  // No host argument, so this binds the wildcard address in both families - 0.0.0.0 and
+  // [::] - and the service is reachable on every interface the host holds, not only on
+  // loopback. Deliberate rather than overlooked: PORT is the only network key the
+  // specification defines, and accepting a bind address here would add a configuration
+  // key this service was never given. Restricting who can reach the port is therefore a
+  // deployment obligation, and README.md carries it as a required control rather than a
+  // suggestion - "Mandatory edge controls", row 9.
   server.listen(resolvedPort);
   return server;
 }
