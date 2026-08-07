@@ -40,6 +40,8 @@ curl -s -X POST http://localhost:8000/api/address \
     - [Running the `nominatim` provider](#running-the-nominatim-provider)
 12. [Deployment](#deployment)
     - [Mandatory edge controls](#mandatory-edge-controls)
+    - [Resource envelope](#resource-envelope)
+    - [Sizing platform concurrency](#sizing-platform-concurrency)
 13. [Observability and Health](#observability-and-health)
 14. [Performance Characteristics](#performance-characteristics)
 15. [Troubleshooting](#troubleshooting)
@@ -179,7 +181,7 @@ Two disclosures are the reason, and both land squarely on code paths this servic
 
 Node.js **24.19.0** is the current patched Active LTS release, the version this documentation was written against, and the runtime **every executed request and response shown in this document was captured on**. Because `24.19.0 > 24.18.1 > 24.14.1`, it carries both sets of fixes.
 
-Two tables in this document were **not** produced on it, and each says so where it appears: the hostile-payload table in [Request limits](#request-limits) and the per-request cost table in [Resource envelope](#resource-envelope) are heap measurements taken on **Node 22**. They are labelled rather than silently mixed in, because a memory figure belongs to the runtime that produced it — V8's allocation and collection behavior differs across major versions, so read those two as the runtime they name and treat them as indicative rather than exact on 24.19.0. Every other measured figure here — response sizes, status codes, timings, bodies — comes from 24.19.0.
+One table in this document was **not** produced on it, and it says so where it appears: the hostile-payload table in [Request limits](#request-limits) reports heap measurements taken on **Node 22**. It is labelled rather than silently mixed in, because a memory figure belongs to the runtime that produced it — V8's allocation and collection behavior differs across major versions, so read that one as the runtime it names and treat it as indicative rather than exact on 24.19.0. Every other measured figure here — response sizes, status codes, timings, bodies, and the peak-working-set figures in [Resource envelope](#resource-envelope) — comes from 24.19.0.
 
 One nearby advisory that does **not** apply, stated so you do not have to guess: the July batch fixed a `dns.resolveAny()` abort on replies carrying more than 256 A records. This service never calls `resolveAny`, and in fact performs no DNS resolution of its own at all — it imports `node:http`, `node:fs`, `node:path` and `node:url` only, and leaves name resolution to `fetch` — so that specific issue is not reachable through this code. Upgrade anyway for the other ten.
 
@@ -250,6 +252,8 @@ GEOCODING_PROVIDER=fallback    # the chain: Census, then Nominatim, then Google
 >
 > `.env.example` itself holds only empty placeholders, is safe to commit, and must stay committed.
 
+> **⚠ `package-lock.json` is the other file `git add .` will stage.** It is not a credential, so it is a hygiene problem rather than a leak, but it has the same shape: the `npm install` in step 2 writes one, and the two-pattern `.gitignore` does not exclude it either. That is deliberate — the repository ships without a lockfile, for the reasons and with the consequences set out in [Supply chain and reproducibility](#supply-chain-and-reproducibility). Either commit it as a **reviewed** lockfile if you are authorized to, which is the better answer, or keep it out of history the same way as `.env`: `.git/info/exclude` or your global excludes file, never this repository's `.gitignore`.
+
 The service reads configuration from the process environment and nothing else — it does not open `.env`, because it has no runtime dependencies and no dotenv loader. Choose one of these:
 
 ```bash
@@ -271,7 +275,7 @@ Note that option B replaces `npm start`, because `npm start` runs `node server.j
 npm start          # equivalently: node server.js
 ```
 
-The process **writes nothing to standard output** when it starts. That is deliberate — the service emits no log line the specification does not call for — so confirm it is live with the request below rather than by watching for a banner.
+The service process **writes nothing to standard output or standard error** when it starts. That is deliberate — it emits no log line the specification does not call for — so confirm it is live with the request below rather than by waiting for a startup message that will never arrive. One caveat about what you will see: `npm start` prints npm's own two lifecycle lines, `> address-geocoding-service@1.0.0 start` and `> node server.js`, before handing off. That output is npm's, not the service's; `node server.js` prints nothing at all. Measured: 59 bytes on stdout from `npm start`, all of it npm's banner, and 0 bytes from the process itself on either stream.
 
 ### 5. Verify
 
@@ -324,7 +328,7 @@ This applies to the **documentation build only**. The service has zero runtime d
 **What is and is not reproducible, stated plainly.** `package.json` pins the one direct dependency exactly, at `jsdoc@4.0.5`. It does **not** pin that package's own dependencies, and **this repository intentionally ships no `package-lock.json`** — the lockfile is excluded by the project plan that governs these files. Two consequences follow, and neither should be discovered later:
 
 - **A fresh `npm install` can produce a different tree than the one measured here.** JSDoc's transitive dependencies are declared as ranges, so they resolve to whatever satisfies them on the day you install. The closure measured for this documentation was **30 packages** (31 lines from `npm ls --all --parseable`, counting the project root). Yours may differ.
-- **`npm ci` cannot be used, and `npm audit` does not work.** Both read a lockfile. `npm ci` fails outright; `npm audit` exits with `ENOLOCK`. Any pipeline step that assumes either is available will fail here, and that is a property of the repository rather than a misconfiguration on your side.
+- **`npm ci` and `npm audit` do not work on the repository as cloned.** Both read a lockfile. Measured on a fresh clone: `npm ci` exits 1 with `code EUSAGE`, and `npm audit` exits 1 with `code ENOLOCK`. Any pipeline step that assumes either is available will fail there, and that is a property of the repository rather than a misconfiguration on your side. **Both start working the moment you install**, because `npm install` writes a `package-lock.json` locally — measured on the same manifest, `npm ci` then exits 0 with `added 30 packages` and `npm audit --audit-level=low` exits 0 with `found 0 vulnerabilities`. Read that carefully rather than as reassurance: a green audit after your own install describes a tree *you* resolved on the day you resolved it and that nobody reviewed, which is a weaker statement than the same command against a committed lockfile. It is also why a pipeline can appear to work locally and fail on a clean checkout, and why the lockfile that made it pass should not be committed unreviewed.
 
 **What was verified, and how.** With the 30-package closure installed on Node 24.19.0, `npm audit --audit-level=low` reported **0 vulnerabilities**. That is a point-in-time result for one resolved tree, not a standing guarantee for the tree you will resolve — which is exactly why the procedure below is a per-build obligation and not a one-time check.
 
@@ -847,7 +851,7 @@ All four are applied by `validateAddress`, and all four must pass.
 |-------|-------|-------------|
 | Batch size | 1000 addresses | `handlePostAddresses`, rejecting with `413` |
 | CSV rows | 1000 data rows | `handlePostUpload`, rejecting with `413` |
-| Request timeout | 30 seconds | Two mechanisms, one figure: `requestTimeout` bounds *receiving* the request, and a 30-second operation deadline started by `routeRequest` bounds *answering* it |
+| Request timeout | 30 seconds | Two mechanisms, one figure: `requestTimeout` bounds *receiving* the request, and a 30-second operation deadline started by `routeRequest` bounds *answering* it. Answering is enforced to the millisecond; receiving is enforced to within one 5-second sweep — see [Enforcement granularity of the receiving half](#enforcement-granularity-of-the-receiving-half) |
 
 **Those three are the specification's (§6.3.2.5), and they are the only limits this service imposes.** In particular there is **no request-size limit in bytes**, no header timeout of its own, and no cap on concurrent connections. That is a deliberate reading of the contract rather than an omission: the specification counts *items* and *rows*, so a request carrying 1000 addresses is within the limit however long its strings are, and a byte ceiling would refuse requests the contract permits — while a socket cap or a shorter header timeout would end a connection with an outcome none of the five documented status codes covers. Everything else at the transport level is Node's own default.
 
@@ -882,8 +886,27 @@ Source: `server.js` `readJsonBody`
 
 **Why the request timeout takes two mechanisms.** Node's `requestTimeout` bounds only the time allowed to *receive* a complete request from the client; it protects against a slow or stalled uploader. It does not bound how long a handler then runs. On its own it would therefore leave the documented 30-second limit unenforced for the part of a request that actually takes time — a handler walking the provider chain could run far longer while `requestTimeout` sat satisfied, having received the request promptly. So a separate operation deadline, built from the same 30-second figure, is started at dispatch and threaded through every provider call, retry wait, and batch iteration. What a caller experiences is one limit; delivering it needs both halves. See [Performance Characteristics](#performance-characteristics) for what happens when the deadline is reached.
 
-`requestTimeout` is the one transport setting `startServer` passes; every other connection-level setting is left at Node's default, so no limit this documentation does not state is in force.
-Source: `server.js` `startServer`
+<a id="enforcement-granularity-of-the-receiving-half"></a>
+
+**Enforcement granularity of the receiving half.** `startServer` passes two transport settings, and only the first is a limit. `requestTimeout` is 30000 ms. `connectionsCheckingInterval` is 5000 ms, and it is the interval at which Node sweeps incomplete requests looking for ones that have outlived that timeout — enforcement granularity, not a limit of its own. It refuses nothing that 30 seconds does not already refuse, and it changes no status code, message, or response shape.
+
+It has to be set because the default granularity is as coarse as the limit it enforces. Node's own default for the sweep is 30000 ms, and a request is reaped at the first tick whose time already exceeds the request's age plus the timeout — never earlier. A request that stalls just after a tick therefore survives that tick, is only 30 seconds old midway through the next interval, and is not released until the tick after that. Left at the default, the effective bound is the half-open interval **(30 s, 60 s]**. Measured before the interval was set: a client that sent one body byte every two seconds was released at a request age of **59.99 s** — 199.9 % of the documented figure — and, on repeat runs started at different offsets, always at 60.00 s since the process began listening, which is the second tick and the proof of the mechanism.
+
+At 5000 ms the bound is 30 seconds plus at most one tick, so the guarantee is **(30 s, 35 s]**. Where a given request lands inside that window depends only on when it started relative to the sweep, which is why the same client was run at six different offsets rather than once. Measured after the change, one byte every two seconds, Node.js 24.19.0:
+
+| Request started, relative to the sweep | Released at request age |
+|----------------------------------------|-------------------------|
+| immediately after listen | **30.03 s** |
+| immediately after listen (repeat) | **30.03 s** |
+| 4.5 s later | **30.52 s** |
+| 3.75 s later | **31.30 s** |
+| 2.5 s later | **32.53 s** |
+| 1.25 s later | **33.79 s** |
+
+Every run answered `408 Request Timeout` with `Connection: close`, closed cleanly with no socket error, and `/health` answered `200` immediately afterwards. Cross-checked on Node.js 22.23.2: **30.05 s** and **32.55 s** — the behaviour is the runtime's, not a version artefact, in both directions.
+
+So plan for **30–35 seconds** of socket holding time for a stalled sender rather than 30 exactly. A sweep cannot be exact, and a per-socket timer accurate to the millisecond would mean re-implementing enforcement the runtime already maintains. Everything other than these two settings is left at Node's default, so no limit this documentation does not state is in force.
+Source: `server.js` `startServer`, `TIMEOUT_SWEEP_INTERVAL_MS`
 
 ```bash
 curl -s -i -X POST http://localhost:8000/api/address -H 'Content-Type: text/plain' -d 'x' | head -n 1
@@ -982,6 +1005,8 @@ The whole service is [`server.js`](server.js): **24 exported functions plus 21 p
 
 Inline `//` comments in the file explain **why**, not what. Nine behaviors carry one, chosen because each is a place a reader would otherwise guess wrongly: the RFC 4180 quote handling, the CRLF stripping, the post-split trim, the ZIP+4 split, the case folding, the provider ordering, the retry budget, the batch rejection, and the `200`-with-domain-error convention.
 
+**How to follow the rendered-reference links below.** Each group ends with a `Source:` line pointing into the generated reference as `docs/api/module-server.html#~<symbol>`. That is the path from the **repository root**, so it resolves in the repository copy of this file once `npm run docs` has produced the tree. If you are reading this text as the generated home page instead, that page is the home page's *sibling*: drop the directory and use `module-server.html#~<symbol>`, or click **server** in the sidebar and then the symbol. The same substitution applies to the `docs/api/server.js.html` link above. See [Generating API Documentation](#generating-api-documentation) for why the two contexts differ.
+
 ### The pipeline
 
 ```mermaid
@@ -1021,7 +1046,7 @@ flowchart LR
 
 Two details worth knowing. `startServer` treats an empty `PORT` as unset, because `.env.example` ships `PORT=` blank and `Number('')` is `0`, which would bind an arbitrary free port. And the rejected-promise handler lives in the `createServer` callback rather than inside the router, so an unexpected throw becomes a generic `500` instead of an unhandled rejection that kills the process.
 
-*Source: [`server.js` L1323-L2098](server.js), Group 1; Technical Specification §6.3.2.2, §6.3.2.5, §8.1.2.3. Rendered reference: [`docs/api/module-server.html#~startServer`](docs/api/module-server.html#~startServer) when reading this file in the repository, or [`module-server.html#~startServer`](module-server.html#~startServer) when reading it as the generated home page.*
+*Source: [`server.js` L1323-L2098](server.js), Group 1; Technical Specification §6.3.2.2, §6.3.2.5, §8.1.2.3. Rendered reference: [`docs/api/module-server.html#~startServer`](docs/api/module-server.html#~startServer).*
 
 ### Group 2 — Route handlers
 
@@ -1041,7 +1066,7 @@ Every one of those checks is local — a file the service ships with, and config
 
 Four of the five handlers take the same optional cancellation context, `handleGetReady` included, because it reads the dataset and so has real work to abandon: a client that disconnects gets nothing written, and an expired deadline gets the same reported outcome as any other endpoint. `handleGetHealth` takes none, because it performs no I/O for a deadline to interrupt.
 
-*Source: [`server.js` L2101-L2581](server.js), Group 2; Technical Specification §7.2.2, §6.3.5.3. Rendered reference: [`docs/api/module-server.html#~handlePostAddress`](docs/api/module-server.html#~handlePostAddress) when reading this file in the repository, or [`module-server.html#~handlePostAddress`](module-server.html#~handlePostAddress) when reading it as the generated home page.*
+*Source: [`server.js` L2101-L2581](server.js), Group 2; Technical Specification §7.2.2, §6.3.5.3. Rendered reference: [`docs/api/module-server.html#~handlePostAddress`](docs/api/module-server.html#~handlePostAddress).*
 
 ### Group 3 — Processing pipeline
 
@@ -1057,7 +1082,7 @@ The division between `parseAddress` and `validateAddress` is worth stating: pars
 
 `processAddress` never throws. Every failure becomes a `ProcessingError` inside the result, which is what lets a batch report per-item outcomes instead of aborting on the first bad row. The first three stages short-circuit; geocoding does not, because its failure still leaves a useful normalized address behind.
 
-*Source: [`server.js` L2584-L3017](server.js), Group 3; Technical Specification §6.3.3.2. Rendered reference: [`docs/api/module-server.html#~parseAddress`](docs/api/module-server.html#~parseAddress) when reading this file in the repository, or [`module-server.html#~parseAddress`](module-server.html#~parseAddress) when reading it as the generated home page.*
+*Source: [`server.js` L2584-L3017](server.js), Group 3; Technical Specification §6.3.3.2. Rendered reference: [`docs/api/module-server.html#~parseAddress`](docs/api/module-server.html#~parseAddress).*
 
 ### Group 4 — CSV handling
 
@@ -1068,7 +1093,7 @@ The division between `parseAddress` and `validateAddress` is worth stating: pars
 
 `parseCsv` carries the most important comment in the file — the reproduced naive-split corruption from [Data Contract](#data-contract), written into the code at the point where a future maintainer would be tempted to replace the tokenizer with `split(',')`.
 
-*Source: [`server.js` L3020-L3326](server.js), Group 4; Technical Specification §2.1 F-001. Rendered reference: [`docs/api/module-server.html#~readAddresses`](docs/api/module-server.html#~readAddresses) when reading this file in the repository, or [`module-server.html#~readAddresses`](module-server.html#~readAddresses) when reading it as the generated home page.*
+*Source: [`server.js` L3020-L3326](server.js), Group 4; Technical Specification §2.1 F-001. Rendered reference: [`docs/api/module-server.html#~readAddresses`](docs/api/module-server.html#~readAddresses).*
 
 ### Group 5 — Geocoding providers
 
@@ -1093,7 +1118,7 @@ Six adapter details a reader can miss:
 
 The Nominatim adapter carries an additional obligation the code cannot discharge on its own; see [Provider matrix](#provider-matrix).
 
-*Source: [`server.js` L3329-L3909](server.js), Group 5; Technical Specification §6.3.2.3, §6.3.4.1, §6.3.4.2, §6.3.4.3. Rendered reference: [`docs/api/module-server.html#~selectProvider`](docs/api/module-server.html#~selectProvider) when reading this file in the repository, or [`module-server.html#~selectProvider`](module-server.html#~selectProvider) when reading it as the generated home page.*
+*Source: [`server.js` L3329-L3909](server.js), Group 5; Technical Specification §6.3.2.3, §6.3.4.1, §6.3.4.2, §6.3.4.3. Rendered reference: [`docs/api/module-server.html#~selectProvider`](docs/api/module-server.html#~selectProvider).*
 
 ### Group 6 — Support
 
@@ -1102,7 +1127,7 @@ The Nominatim adapter carries an additional obligation the code cannot discharge
 | `withRetry` | Runs an operation up to `retries + 1` times. The computed interval doubles per attempt — 500 ms then 1000 ms — with each wait drawn uniformly from the lower half of its interval, so waits land in `[250, 500)` then `[500, 1000)` ms; that is equal jitter, and it keeps a fleet from retrying in lockstep. Only a failure explicitly flagged retryable is attempted again; everything else, including a missing credential that cannot become present between attempts, stops immediately. A provider-supplied `Retry-After` replaces the computed backoff when it fits inside a minute and ends the attempt when it does not. Every wait is interruptible, so a disconnected client does not hold the run for the remaining delay. |
 | `createError` | Builds the F-008 error object with its five keys in the specification's order. Pairing `error_type` with `stage` is what lets a consumer tell a data problem from an infrastructure problem without parsing message text. |
 
-*Source: [`server.js` L3911-L4053](server.js), Group 6; Technical Specification §6.3.5.1, §2.1 F-008. Rendered reference: [`docs/api/module-server.html#~withRetry`](docs/api/module-server.html#~withRetry) when reading this file in the repository, or [`module-server.html#~withRetry`](module-server.html#~withRetry) when reading it as the generated home page.*
+*Source: [`server.js` L3911-L4053](server.js), Group 6; Technical Specification §6.3.5.1, §2.1 F-008. Rendered reference: [`docs/api/module-server.html#~withRetry`](docs/api/module-server.html#~withRetry).*
 
 ### Type definitions
 
@@ -1206,19 +1231,21 @@ The four fields are assembled into a single-line query string. No IP address, he
 
 Assume every provider logs the queries it receives. Read the terms of whichever you enable, and if the addresses you process are personal data under a regime such as the GDPR or a US state privacy law, then selecting a provider is a processor decision with the obligations that follow — a contractual basis, a lawful basis for the transfer, and a record of it. This service cannot make that decision for you, which is why `GEOCODING_PROVIDER` has no default.
 
-**What the request path itself exposes.** All five endpoints are unauthenticated by design ([Limitations](#limitations-and-out-of-scope)), so anyone who can reach the service can submit addresses and read geocodes, and can spend your metered quota doing it. Put an authenticating proxy in front; the requirements are in [Managed platform](#managed-platform). Responses carry `Cache-Control: no-store` so intermediaries do not retain them ([Response headers](#response-headers)). Where provider credentials travel differs by provider, and the difference decides what you have to redact:
+**What the request path itself exposes.** All five endpoints are unauthenticated by design ([Limitations](#limitations-and-out-of-scope)), so anyone who can reach the service can submit addresses and read geocodes, and can spend your metered quota doing it. Put an authenticating proxy in front; the requirements are in [Managed platform](#managed-platform). Responses carry `Cache-Control: no-store` so intermediaries do not retain them ([Response headers](#response-headers)).
 
-| Provider | Credential travels in | Redaction obligation |
-|----------|-----------------------|----------------------|
-| `google` | the **request URL**, as the `key` query parameter — that is the only method the Geocoding API supports | Redact outbound request URLs anywhere they are logged. Any egress proxy, network appliance, or connection log that records the full URL records the key with it |
-| `smartystreets` | an `Authorization: Basic` header | Redact `Authorization` in any log that captures request headers |
-| `census`, `nominatim` | no credential is sent | None |
+**Where the provider credential travels — it is not the same for both.** `census` and `nominatim` send no credential at all, so only two providers have anything to protect here, and they protect it differently. The difference decides what you have to redact:
 
-The service itself never logs, and it withholds the request URL from every message it raises for exactly this reason ([Group 5 — Geocoding providers](#code-walkthrough)) — but the redaction above is the surrounding infrastructure's job, not something this process can do for it. A proxy that logs request URLs will also log the addresses in any query string it adds. Configure redaction accordingly.
+| Provider | Credential transport | What that means for a log |
+|----------|----------------------|---------------------------|
+| `smartystreets` | An `Authorization: Basic` header carrying `SMARTYSTREETS_AUTH_ID` and `SMARTYSTREETS_AUTH_TOKEN`. Smarty accepts a query-parameter form as well; this service deliberately does not use it. | Nothing sensitive is in the URL, so a URL-only access log does not capture the credential. Anything that records request **headers** — a forward proxy, an APM agent, a tracing span — does. Redact `Authorization`. |
+| `google` | The `GOOGLE_MAPS_API_KEY` as a **`key=` query parameter in the request URL**. This is not a choice this service makes: Google's Geocoding API authenticates by query parameter and offers no header equivalent. | Any egress log, proxy access log, or tracing span that records the **request URL** records the key. **Redact `key=` there.** Measured with a placeholder credential, the outbound URL is `https://maps.googleapis.com/maps/api/geocode/json?address=…&key=…` and the only header sent is `Accept: application/json`. |
+| `census`, `nominatim` | No credential is sent. | None. |
+
+Nothing leaks from this process itself. It writes no log lines at all ([Observability and Health](#observability-and-health)), and no provider request URL or credential is ever echoed into a response body — a provider failure is reported by status and provider name, without the URL that carries the key ([Group 5 — Geocoding providers](#code-walkthrough)). The exposure is entirely in whatever sits between this service and the provider, which is exactly the layer you control. Note separately that **the address is in the outbound query string for every provider**, `census` and `nominatim` included, so a URL-logging intermediary captures the addresses whichever provider you configure — and that is a privacy question, not a credential one.
 
 **What this repository publishes.** The fifty addresses themselves were already here: they are the committed contents of `geoaddress-50-csv.csv`. What this document adds is the **coordinate pairing** — [`POST /api/upload`](#post-apiupload) prints that endpoint's complete captured response, which pairs every one of the fifty with the coordinate Census returned for it, and the smaller examples show five more between them. That is a deliberate consequence of this project's documentation contract, which requires every example to show its real response body rather than a summary; it is not an oversight. If you fork this repository into a setting where publishing that pairing is unacceptable, the upload body block is the one to remove, and the aggregate table beside it preserves what the example demonstrates. Note also that the generated `docs/api/index.html` embeds the same content — see [Generating API Documentation](#generating-api-documentation), which is why that tree should not be served from a public origin.
 
-*Source: `server.js` `geocodeAddress` (query construction, `REQUIRED_QUERY_FIELDS`), `geocodeWithGoogle` (the `key` query parameter), `geocodeWithSmartyStreets` (the `Authorization: Basic` header), `sendJson` (response headers), full-source scan for persistence and log sinks; OSMF Nominatim Usage Policy; Technical Specification §1.3.2 (excluded capabilities).*
+*Source: `server.js` `geocodeAddress` (query construction, `REQUIRED_QUERY_FIELDS`), `geocodeWithGoogle` (`key=` query parameter), `geocodeWithSmartyStreets` (`Authorization: Basic` header), `sendJson` (response headers), full-source scan for persistence and log sinks; OSMF Nominatim Usage Policy; Technical Specification §1.3.2 (excluded capabilities).*
 
 <a id="which-failures-are-retried"></a>
 
@@ -1504,7 +1531,7 @@ Provider credentials belong in the platform's secret manager, referenced as envi
 
 **These are deployment prerequisites, not recommendations. Do not expose this service to a network you do not control until every applicable row is in place.**
 
-The reason is structural rather than incidental. Authentication and rate limiting are excluded from this service's scope by its governing specification (see [Limitations and Out of Scope](#limitations-and-out-of-scope)), so **the service contains none and will never contain any** — no API key check, no per-client throttle, no per-caller budget. Every one of the five endpoints answers anyone who can reach the port. The in-process limits the service *does* have — 1000 addresses, 1000 CSV data rows, a 30-second request deadline — bound the *work* one request may ask for; they are not abuse control and cannot be pressed into that role. There is deliberately no socket cap and no body-size limit, because the specification states neither, so nothing in this process bounds how many connections a caller opens or how many bytes one request carries. Concretely, an unauthenticated caller can open connections until the memory envelope is exhausted, a single large request is amplified into a substantially larger response (see [Resource envelope](#resource-envelope)), and with the `fallback` chain one batch can issue up to 7000 upstream provider calls (see [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs)). Nothing in this codebase stands between that caller and your provider bill.
+The reason is structural rather than incidental. Authentication and rate limiting are excluded from this service's scope by its governing specification (see [Limitations and Out of Scope](#limitations-and-out-of-scope)), so **the service contains none and will never contain any** — no API key check, no per-client throttle, no per-caller budget. Every one of the five endpoints answers anyone who can reach the port. The in-process limits the service *does* have — 1000 addresses, 1000 CSV data rows, a 30-second request deadline — bound the *work* one request may ask for; they are not abuse control and cannot be pressed into that role. There is deliberately no socket cap and no body-size limit, because the specification states neither, so nothing in this process bounds how many connections a caller opens or how many bytes one request carries. Concretely, an unauthenticated caller can open connections until the memory envelope is exhausted, a single large request costs roughly **12 × its payload in peak memory** and produces a response roughly 3 × its payload (see [Resource envelope](#resource-envelope)), and with the `fallback` chain one batch can issue up to 7000 upstream provider calls (see [How many upstream calls one address costs](#how-many-upstream-calls-one-address-costs)). Nothing in this codebase stands between that caller and your provider bill.
 
 The controls therefore have to live at the edge — Cloud Run, a load balancer, or the reverse proxy in [TLS termination](#tls-termination):
 
@@ -1512,8 +1539,8 @@ The controls therefore have to live at the edge — Cloud Run, a load balancer, 
 |---|---------|---------------|---------------------------|
 | 1 | **Authenticated access.** Cloud Run IAM (`--no-allow-unauthenticated`) with per-caller service accounts, or an authenticating proxy or API gateway in front. | **Always.** | Without it, every other control below is per-IP guesswork against an anonymous population. Authentication is what makes a quota attributable, a bad actor revocable, and an incident investigable. |
 | 2 | **Per-client connection and request-rate quotas** at the edge. | **Always.** | The service caps nothing at the socket level, so a single client can open as many connections as the instance's memory allows and crowd out every other caller. A per-client ceiling is what turns a shared instance into a fair one. |
-| 3 | **Body-size limit** at the edge, sized for the batches your callers actually send. | **Always.** | The service enforces no size limit of its own, so whatever the edge applies is the only one in force. Set it above the largest contract-valid request — a 1000-address batch can exceed 1 MiB — or the proxy will refuse requests the API accepts, and it refuses them with its own HTML page rather than the documented `413`. Present in the Nginx listing as `client_max_body_size 8m`. |
-| 4 | **Concurrency limit** at the platform, sized from the measured per-request memory cost. | **Always.** | The service caps nothing itself, so this is the only bound on how many requests share an instance. Derive it from the per-request heap figures in [Resource envelope](#resource-envelope); repeated here because it is a control and not only a tuning knob. |
+| 3 | **Body-size limit** at the edge. This is the **only** enforcement point for the byte dimension of the contract, and the number it holds is an input to row 4. | **Always.** | The service enforces no size limit of its own — the specification counts items and rows, not bytes — so whatever the edge applies is the only one in force, and if the edge applies none then none exists. A request's peak memory is about **12 × its payload** ([Resource envelope](#resource-envelope)), so the cap you choose *is* the per-request memory ceiling: 8 MiB ⇒ ~96 MB, 32 MiB ⇒ ~390 MB against a 512 MiB instance. Set it above the largest contract-valid request you intend to serve — a 1000-address batch can exceed 1 MiB — and below `envelope ÷ 12 ÷ intended concurrency`. Too low and the proxy refuses requests the API accepts, with its own HTML page instead of the documented `413`. Present in the Nginx listing as `client_max_body_size 8m`. |
+| 4 | **Concurrency limit** at the platform, derived from row 3's number. | **Always.** | The service caps nothing itself, so this is the only bound on how many requests share an instance. Use the procedure in [Sizing platform concurrency](#sizing-platform-concurrency): the larger of a ~30 MB per-item floor and 12 × row 3's byte cap, divided into the envelope. With `client_max_body_size 8m` that is about **5 concurrent requests** per 512 MiB instance. Repeated here because it is a control and not only a tuning knob. |
 | 5 | **Circuit breaking / outlier ejection** at the load balancer. | **Always.** | The service has no breaker of its own. A provider outage turns every request into a full timeout-and-retry walk of the chain, and without a breaker that backlog is absorbed by your instances until the platform's concurrency limit converts it into refused or queued requests. |
 | 6 | **Restrict the Google key to the Geocoding API only**, in the Google Cloud console. | Whenever `google` is reachable — including via `fallback`. | An unrestricted key is usable against every API in the project, so a leak is not scoped to geocoding. Google's own guidance is explicit that unrestricted keys can incur charges. |
 | 7 | **Restrict the Google key by IP/CIDR** to the service's egress addresses, which requires **stable egress** — on Cloud Run, a VPC connector or Direct VPC egress with Cloud NAT. | Whenever `google` is reachable. | An IP restriction is what makes a leaked key useless to anyone else. It only holds if your egress addresses are stable, which by default on a serverless platform they are not — so the egress configuration is part of the control, not a prerequisite for it. |
@@ -1594,6 +1621,8 @@ Three things about that listing worth stating rather than leaving to be inferred
 
 CSP and frame-ancestors headers are deliberately **not** in the listing. Every route this proxy fronts returns `application/json` and none is a document a browser renders, so those headers would be inert. They do become relevant for the generated HTML in `docs/api/` — but that is a separate artifact with a separate policy, and [Generating API Documentation](#generating-api-documentation) explains why it should not be served from a public origin at all.
 
+<a id="health-probe-configuration"></a>
+
 ### Health probe configuration
 
 | Probe | Path | Method | Success | Suggested period | Suggested failure threshold |
@@ -1607,7 +1636,26 @@ Point liveness at `/health` and readiness at `/ready`, never the reverse. `/heal
 
 `/ready` catches two distinct problems, each with its own `message`: a missing or unrecognized `GEOCODING_PROVIDER`, and a provider selected without the credential it needs (`missing_credential`). What it does not catch is an instance whose configuration is complete but whose egress is blocked; that surfaces as `geocoding_error` on real traffic, so alert on the error rate rather than expecting the probe to find it. [`GET /ready`](#api-documentation) sets out the full list of what the probe leaves unproven.
 
-**Any probe timeout works, including the default.** Every check is local — one 2250-byte file read and a look at the environment — so the probe answers in single-digit milliseconds and cannot hang on an upstream. Measured at 1.6–7.0 ms, the slowest being the first call on a cold process.
+**Neither probe can hang on an upstream, but neither is immune to the work in flight beside it.** Every check is local — one 2250-byte file read and a look at the environment — so no probe response waits on a provider. What a probe *does* wait for is the event loop, and this service processes a request body synchronously once it has arrived. A probe issued while a large request is being tokenized and serialized is answered after that span finishes, not during it.
+
+Measured with a keep-alive prober at 100 ms intervals, one request in flight, Node.js 24.19.0:
+
+| In flight | `/health` maximum during |
+|-----------|--------------------------|
+| nothing (idle) | 7.19 ms |
+| 1000 dataset-shaped rows — the documented maximum shape | 27–119 ms |
+| 15.63 MiB (1000 rows × 16 KiB, contract-legal) | 299 ms |
+| 32 MiB in a single CSV field | 431 ms |
+
+The bound scales with payload bytes at roughly **25–30 ms per MiB**, and it is the same for a JSON batch as for a CSV upload — 256 ms and 299 ms respectively for the same 15.63 MiB of content. Every probe in every run answered `200`; the exposure is latency, never a failed check.
+
+**So set a probe timeout with headroom rather than relying on a platform default.** A default of 1 s is comfortable for documented-shape traffic and for payloads up to about 32 MiB. Beyond that, bound it the other way — with the row-3 byte cap in [Mandatory edge controls](#mandatory-edge-controls) — because a probe timeout shorter than the largest in-flight synchronous span is how an orchestrator restarts a healthy process and drops its in-flight work (see [Recovery expectations](#recovery-expectations)). With `client_max_body_size 8m` in force the worst case is about 200 ms, and any timeout works again.
+
+An earlier revision of this section stated that any probe timeout worked, including the default, and that probes answered in single-digit milliseconds. That held for documented-shape traffic and not for large payloads: before `parseCsv` was changed to copy runs rather than characters, one contract-legal 15.63 MiB upload held `/health` for **2369 ms**, and a 32 MiB field for over 3 s. The figures above are what it costs now.
+Source: `server.js` `parseCsv`, `sendJson`
+
+**`/ready` has a second, independent source of latency, and it is worth a wider timeout than `/health`.** It reads the dataset from disk on every call, so its tail follows the filesystem rather than the event loop: measured idle at p50 1.6 / max 2.3 ms, but **p95 24.9 and max 101.7 ms under concurrent load**, against a no-I/O `/health` control of p95 8.8 in the same run. Give the readiness probe a timeout in the hundreds of milliseconds rather than tens, and keep the failure threshold at 3 so a single filesystem stall does not pull a working instance out of rotation. Full distributions and the `/health` comparison are in [Performance Characteristics](#performance-characteristics).
+Source: `server.js` `handleGetReady`
 
 A failing readiness probe returns `500`, not the conventional `503`: the specification's status catalogue is frozen at `200`, `400`, `413`, `415`, and `500`, and inventing a sixth code would break that contract. Configure the probe to treat any non-`200` as failure and it behaves identically.
 
@@ -1621,23 +1669,64 @@ A failing readiness probe returns `500`, not the conventional `503`: the specifi
 |----------|----------|
 | CPU | 1 vCPU per instance. Work is I/O-bound on provider calls; a second core buys little. |
 | Memory | **512 MiB**, the specification's figure. What one request costs against it is measured below. |
-| Concurrency | Left to the platform. The service caps nothing at the socket level, so per-instance concurrency is bounded by the memory envelope rather than by a number this process enforces — size it from the per-request cost below. Batch and upload requests process sequentially *inside* one request, so throughput scales by adding instances rather than by raising per-instance concurrency. **If you run the `nominatim` provider, read this together with [Running the `nominatim` provider](#running-the-nominatim-provider)**: the request spacing is per-instance, while the usage policy limit is per-application, so adding instances multiplies the rate the endpoint sees. |
+| Concurrency | Left to the platform. The service caps nothing at the socket level, so per-instance concurrency is bounded by the memory envelope rather than by a number this process enforces — size it with the procedure below. Batch and upload requests process sequentially *inside* one request, so throughput scales by adding instances rather than by raising per-instance concurrency. **If you run the `nominatim` provider, read this together with [Running the `nominatim` provider](#running-the-nominatim-provider)**: the request spacing is per-instance, while the usage policy limit is per-application, so adding instances multiplies the rate the endpoint sees. |
 | Disk | None. Nothing is written at runtime. |
 
-**What one request costs.** The sizing driver is the *response*, not the request, which is worth knowing before tuning the envelope. The F-008 error schema repeats `raw_value` in every error object alongside the copy already in the result, so a large input is amplified on the way out. Measured on **Node 22** — again not the 24.19.0 runtime the executed examples come from, and labelled for the same reason ([why](#the-runtime-version-is-a-security-control)) — against the running service, one fresh process per payload, peak heap reported as the rise above a collected baseline:
+#### What one request costs
 
-| Request | Request size | Response size | Peak heap for that request |
-|---------|--------------|---------------|----------------------------|
-| 1000 unparseable addresses | 6015 bytes | 381735 bytes (0.36 MiB) | 1.65 MiB |
-| 1000 addresses failing two validation rules | 31015 bytes (0.03 MiB) | 508735 bytes (0.49 MiB) | 2.32 MiB |
-| 1000 addresses of ~1 KiB each | 1002015 bytes (0.96 MiB) | **4392735 bytes (4.19 MiB)** | **11.30 MiB** |
-| The same 1000 rows as a CSV upload | 32123 bytes (0.03 MiB) | 508735 bytes (0.49 MiB) | 2.64 MiB |
+Two things drive it, and a request pays whichever is larger: the **number of items** — because a result object per item is built and held until the response is written — and the **total bytes** of the payload, because the response is a multiple of them.
 
-Two rows repay a second look. **The third is the amplification figure**: 0.96 MiB in becomes 4.19 MiB out, a factor of 4.4, entirely because each of the 1000 error objects carries its own copy of a ~1 KiB `raw_value`. That factor, not the request size, is what the memory envelope has to absorb — and it is why the cost is set by the *length* of the addresses and not only by their number. **The fourth row is the same 1000 rows as the second**, delivered as a CSV upload instead of a JSON batch: the two responses are byte-identical at 508735 bytes, so the pair isolates the cost of the delivery mechanism alone, which is the difference between 2.32 and 2.64 MiB.
+The multiple comes from the response schema and is not avoidable at this layer. Each `raw_value` is serialized **three** times: once as `AddressResult.raw_value`, once inside `results[].errors[]`, and once again in the top-level `errors` array, which is the same error objects flattened rather than a second set. Add the four `parsed` components, which together are about as long as the value again, and a request of *n* bytes produces a response of roughly 3*n* and a peak of roughly 11*n*. That is the shape of the F-008 contract, so it is documented rather than worked around.
 
-The worst of the four is 11.30 MiB of heap for one request. Divide the envelope by that per-request cost to size platform concurrency for your own traffic, and leave headroom: V8 does not collect at 100% of the heap. Because this process caps no number of sockets, that division is the sizing exercise — see [Mandatory edge controls](#mandatory-edge-controls), row 4.
+**Metric.** Figures below are the rise in **peak working set** (`PeakWorkingSet64`) above a warmed, collected floor, one fresh process per payload. Working set, not V8 heap: the 512 MiB envelope is a container limit, and a heap figure understates what the container sees by roughly a factor of two. Earlier revisions of this table reported heap rises against the same envelope, which made the sizing arithmetic optimistic before any other consideration. Measured on Node.js 24.19.0 with an instant provider stub so provider latency does not colour the memory result.
 
-*Source: Technical Specification §8.1.1.1; measured with a 1000-item batch and a 1000-row upload.*
+**By item count** — 1000 items, the documented maximum, delivered both ways. Fixtures are stated exactly so the rows can be reproduced:
+
+| Request | Request size | Response size | Peak working set |
+|---------|--------------|---------------|------------------|
+| 1000 × `xxx` — unparseable, one component where four are required | 6015 bytes | 381735 bytes (0.36 MiB) | 3.28 MB |
+| 1000 × `1 Main St ,Springfield,XYZ,12` — parseable, failing two validation rules | 32015 bytes (0.03 MiB) | 863515 bytes (0.82 MiB) | 7.93 MB |
+| The same 1000 values as a CSV upload | 33009 bytes (0.03 MiB) | 863515 bytes — byte-identical | 5.11 MB |
+| 1000 × a 999-character value failing one validation rule | 1002015 bytes (0.96 MiB) | 4391735 bytes (4.19 MiB) | 21.76 MB |
+| The same 1000 values as a CSV upload | 1003009 bytes (0.96 MiB) | 4391735 bytes — byte-identical | 20.47 MB |
+| **1000 valid dataset-shaped addresses, fully geocoded** | 41015 bytes (0.04 MiB) | 412956 bytes (0.39 MiB) | **28.84 MB** |
+| The same 1000 rows as a CSV upload | 42009 bytes (0.04 MiB) | 412956 bytes — byte-identical | **29.75 MB** |
+
+The last pair is the realistic worst case and the largest of the seven, even though its payload is the second smallest: every one of its 1000 results carries a populated `parsed`, `normalized` and `geocode` object, where the failing rows carry `null`s. So **budget about 30 MB for a documented-shape request at the item limit**, and note that each pair of rows is byte-identical in response — delivery mechanism is not a cost driver.
+
+**By payload bytes** — the same 1000-item and single-item limits with long values, which is where the byte dimension takes over. Every row below satisfies every documented limit, because no limit is expressed in bytes:
+
+| Request | Request size | Response size | Peak working set | Peak ÷ request |
+|---------|--------------|---------------|------------------|----------------|
+| CSV upload, 1 row × 4 MiB quoted field | 4.00 MiB | 12.00 MiB | 43.75 MB | 10.9× |
+| CSV upload, 1 row × 8 MiB | 8.00 MiB | 24.00 MiB | 83.82 MB | 10.5× |
+| CSV upload, 1 row × 16 MiB | 16.00 MiB | 48.00 MiB | 180.72 MB | 11.3× |
+| CSV upload, 1 row × 32 MiB | 32.00 MiB | 96.00 MiB | 390.12 MB | 12.2× |
+| CSV upload, 1000 rows × 8 KiB | 7.81 MiB | 23.79 MiB | 84.19 MB | 10.8× |
+| JSON batch, 1000 × 8 KiB — same content | 7.81 MiB | 23.79 MiB — byte-identical | 89.64 MB | 11.5× |
+| CSV upload, 1000 rows × 16 KiB | 15.63 MiB | 47.22 MiB | 179.52 MB | 11.5× |
+| JSON batch, 1000 × 16 KiB — same content | 15.63 MiB | 47.22 MiB — byte-identical | 166.96 MB | 10.7× |
+
+**The multiplier is 10.5× to 12.2× of the payload, and it is the same for both endpoints.** The two byte-identical pairs are the proof: 84.19 against 89.64 MB, and 179.52 against 166.96 MB — within noise of each other in both directions. Cross-checked on Node.js 22.23.2: the 1000 × 16 KiB upload cost 162.57 MB, the 16 MiB single field 164.94 MB and the 1000 × 16 KiB JSON batch 174.23 MB, so the figures are not a runtime artefact.
+
+That symmetry is recent, and worth stating because an earlier revision of this section documented the opposite. The CSV tokenizer used to accumulate each field one character at a time, which cost roughly 500 MB of heap to hold 15.63 MiB of field text; the same payload as a JSON batch cost 167 MB. A single contract-legal 15.63 MiB upload therefore peaked at **757 MB — 1.48× the whole 512 MiB envelope, at a concurrency of one** — and this section described the upload-versus-batch difference as an additive 0.32 MiB when it was in fact multiplicative and reached +590 MB. `parseCsv` now copies whole runs of characters instead, the same payload peaks at 179.52 MB, and the delivery mechanism costs nothing measurable either way.
+Source: `server.js` `parseCsv`
+
+<a id="sizing-platform-concurrency"></a>
+
+#### Sizing platform concurrency
+
+The service caps no number of sockets, so this arithmetic is the only bound on how many requests share an instance. Take the **larger** of the two costs, then divide:
+
+1. **Per-item floor:** about **30 MB** per in-flight request at the 1000-item limit.
+2. **Per-byte cost:** about **12 × the largest payload you allow through the edge**.
+3. Concurrency ≈ 512 MiB ÷ that figure, and leave headroom — V8 does not collect at 100 % of the heap, and the figures above are peaks, not averages.
+
+Worked, with the `client_max_body_size 8m` from the [Nginx listing](#tls-termination): 8 MiB × 12 ≈ 96 MB, which is above the 30 MB floor, so 512 ÷ 96 ≈ **5 concurrent requests** per 512 MiB instance. Raise the byte cap and that number falls proportionally: at a 32 MiB cap one request peaks at 390 MB, so a 512 MiB instance can serve one at a time and has no room for a second. **Step 2 is why a byte cap at the edge is a deployment requirement rather than a tuning preference** — without one there is no largest payload to substitute, and the arithmetic has no answer. See [Mandatory edge controls](#mandatory-edge-controls), rows 3 and 4.
+
+*Source: Technical Specification §8.1.1.1. Measured per the metric stated above; the fixtures are described in full so each row can be reproduced.*
+
+<a id="recovery-expectations"></a>
 
 ### Recovery expectations
 
@@ -1664,7 +1753,7 @@ Two probes, two different questions.
 | Checks | nothing beyond the process itself | `GEOCODING_PROVIDER` is set to an accepted value; the dataset is readable; at least one provider in the resolved chain has its credentials |
 | Success body | `{"status":"ok"}` | `{"status":"ready","provider":"census","dataset_records":50}` |
 | Failure | none by design | `500` with `{"status":"not_ready", ...}` and a `message` naming the cause as a provider plus a fixed reason code |
-| Cost | approximately 1.5 ms, no I/O | 1.6–7.0 ms: one 2250-byte file read, and nothing upstream contacted |
+| Cost | approximately 1 ms idle, no I/O — but a probe waits for whatever request is in flight beside it, up to about 300 ms for a 15.63 MiB payload ([Health probe configuration](#health-probe-configuration)) | 1.4–2.3 ms idle, rising to a p95 of 25 ms under load: one 2250-byte file read **per call**, and nothing upstream contacted ([Performance Characteristics](#performance-characteristics)) |
 | Cancellable | not applicable — no I/O to abandon | yes: a disconnected client gets nothing written, an expired deadline gets the deadline outcome |
 | Use for | liveness / restart decisions | routing / traffic decisions |
 
@@ -1692,18 +1781,37 @@ An orchestrator already treats a non-zero exit as a failed start, so nothing is 
 
 Measured on Node.js 24.19.0 against the bundled dataset, `GEOCODING_PROVIDER=census`, over a live network. Numbers are `curl`'s `time_total`, so they include client and network time. Sample sizes are given because two of these rows have a wide spread that a single figure would misrepresent.
 
+**Read these as one host on one network at one moment, not as a specification.** Every row except the two local probes is dominated by a round trip to a provider you do not operate, so the absolute figures are a property of the measuring environment as much as of this code. A re-run on the *same* machine landed outside the single-address range at both ends — a cold first call at 579 ms and a warm floor at 129 ms — and a re-run of the upload came back at 7.34 s and 7.36 s, inside its range. Expect your own numbers to differ, sometimes by tens of percent, and expect a more distant or busier provider to move them much further. The shape of the table below is the part that carries over; the digits are not a budget to hold anyone to.
+
 | Operation | Measured | Dominated by |
 |-----------|----------|--------------|
-| `GET /health` | 1.0 – 15.4 ms, n=20 (first call slowest) | process scheduling |
-| `GET /ready` | 1.6 – 7.0 ms | one 2250-byte file read |
+| `GET /health` | idle 0.9 – 13.7 ms, n=500 (p50 1.0, p95 1.2); the occasional double-digit sample is host scheduling rather than the handler, and it is not reliably the first call | process scheduling |
+| `GET /ready` | idle 1.4 – 2.3 ms, n=500 (p50 1.6, p95 1.9); 5.6 – 6.2 ms for the first call on a cold process; **under load p95 25 ms, max 102 ms** — see below | one 2250-byte file read, on every call |
 | `POST /api/address`, validation failure | 1.5 – 1.7 ms | nothing — the pipeline short-circuits before any provider call |
 | `POST /api/address`, full pipeline with a provider match | 132 – 336 ms, n=8 | the provider round trip |
 | `POST /api/upload`, all 50 dataset records | 6.8 – 7.2 s (about 137 – 144 ms per address), n=3 | 50 sequential provider round trips |
 
-The shape of that table is the important part: the local stages — parse, validate, normalize — cost approximately 1.5 ms per address, and everything else is the provider. A batch's duration is therefore roughly the item count times one provider round trip, and the way to make it faster is a faster or nearer provider, not faster local code. The spread on the upload row is the provider's, not this service's: across those three runs the response was **byte-identical at 21362 bytes** every time while the elapsed time moved by about 350 ms.
+The shape of that table is the important part: essentially all of a request's time is the provider, and the local work is not close to being a factor. Measured directly against the exported functions, 200000 iterations, no HTTP and no provider in the path:
 
-**Why `/ready` costs slightly more than `/health`, and why it is still cheap.** `/health` answers from the process alone, while `/ready` additionally reads the 2250-byte dataset from disk and inspects the environment. Both are local: nothing upstream is contacted, so neither probe can hang on a provider and any probe timeout works, including the platform default. The consequence to keep in mind is not cost but coverage — a provider that is configured yet unreachable still reports ready, and that surfaces as `geocoding_error` on real traffic rather than in the probe.
-Source: `server.js` `handleGetReady`
+| Local work | Per address |
+|------------|-------------|
+| `parseAddress` | 0.00018 ms |
+| `parseAddress` + `validateAddress` | 0.00037 ms |
+| `parseAddress` + `validateAddress` + `normalizeAddress` | **0.00096 ms — about one microsecond** |
+
+Inside a real request the marginal per-address cost is larger, because each item also builds its error objects and is serialized into the response: a 1000-item batch of unparseable addresses, which makes no provider call at all, returns in **14.5 ms (p50, n=40)** — about **0.015 ms per address**. And a whole *single*-address request end-to-end, HTTP and client time included, costs **1.37 ms (p50, n=40, min 1.25)**; that figure describes one request, not one address, and an earlier revision of this section misattributed it to the local stages as "approximately 1.5 ms per address", overstating them by three orders of magnitude. A batch's duration is therefore roughly the item count times one provider round trip, and the way to make it faster is a faster or nearer provider, not faster local code. The spread on the upload row is the provider's, not this service's: across those three runs the response was **byte-identical at 21362 bytes** every time while the elapsed time moved by about 350 ms.
+
+**Why `/ready` costs more than `/health`, and where that difference stops being negligible.** `/health` answers from the process alone. `/ready` additionally reads the 2250-byte dataset from disk **on every call** and inspects the environment. Neither contacts anything upstream, so neither can hang on a provider — but the file read makes `/ready` sensitive to filesystem latency, and filesystem latency is not something this process controls. Measured side by side, same host, same runs:
+
+| | idle, warm, n=500 | first call on a cold process | under concurrent load, n=2000 |
+|---|---|---|---|
+| `/ready` | p50 1.6, p95 1.9, p99 2.3, max **2.3 ms**, 0 samples above 7 ms | 5.6 – 6.2 ms (second call 2.8 – 3.2 ms) | p50 2.1, p95 **24.9**, p99 **45.7**, max **101.7 ms** |
+| `/health` (no I/O, control) | p50 1.0, p95 1.2, max 13.7 ms | — | p50 4.1, p95 8.8, p99 28.0, max 41.1 ms |
+
+The load column is 2000 `/ready` calls at concurrency 15 issued alongside 2000 `/health` and 4000 `POST /api/address` calls on the same instance; every one of the 8000 answered `200`. The `/health` control is what isolates the cause: both endpoints degrade under load, but `/ready`'s p95 is 2.8× the control's, and the per-call disk read is the only difference between them. On a host doing real-time anti-virus scanning of the working directory, expect the tail to be wider still.
+
+Two corrections to earlier revisions of this text, both of which mattered for probe configuration. The documented range was **1.6 – 7.0 ms** with the slowest sample attributed to "the first call on a cold process": the range excluded the tail — a warm process was measured at 14.65 ms before this revision and at up to 101.7 ms under load — and the attribution does not hold, since a cold first call costs about 6 ms and is nowhere near the maximum. What is true is that a cold first call costs roughly twice a warm one. The idle figures also improved as a side effect of the `parseCsv` change: `/ready` parses the dataset on every call, and its warm maximum over 500 samples is now 2.3 ms where a single 100-sample run previously produced 14.65 ms. Nothing here needs a cache to fix: caching the dataset would trade a measurable tail for a staleness the specification does not ask for, and would stop the probe from noticing that the file it reports on has gone.
+Source: `server.js` `handleGetReady`, `readAddresses`
 
 *Per-stage budget and batch targets are governed by Technical Specification §6.3.7.1; the figures above are what this implementation measured rather than a restatement of that budget.*
 
@@ -1724,6 +1832,8 @@ What that means in practice:
 If you are processing a large batch, or working against slow providers, split it into smaller requests sized to finish inside the deadline.
 
 Receiving the request is bounded separately from answering it, by the same 30-second figure: `requestTimeout` covers the client's sending speed and the operation deadline covers the service's processing speed. The two do not compose — a request that arrives promptly gets the full 30-second deadline regardless of how long its receipt took.
+
+The two halves are not enforced to the same precision, and the difference is worth knowing before you set a proxy timeout. Answering is bounded by a deadline checked in-line, so it lands on the figure: measured **30.02 s** for a hanging `fallback` chain and **30.01 s** for a 40-address batch. Receiving is bounded by a periodic sweep, so it lands within one sweep of the figure: measured **30.03 s to 33.79 s** across six starting offsets for a client stalling at one byte every two seconds, with a guaranteed ceiling of 35 s. Size an upstream `proxy_read_timeout` above **35 s**, not above 30 — the [Nginx listing](#tls-termination) uses 60 s, which covers both with room to spare. [Enforcement granularity of the receiving half](#enforcement-granularity-of-the-receiving-half) explains the mechanism.
 
 ---
 
@@ -1808,7 +1918,7 @@ The message is deliberately terse — provider response text is never echoed int
 | `GEOCODING_PROVIDER is not one of ... Set it to one of those values.` | Unrecognized value. Comparison is exact, so `Census` fails where `census` succeeds. The rejected text is deliberately not repeated back — the value you set is the one to check. | Use one of the five values, lower case. |
 | `Every provider failed (google: GOOGLE_MAPS_API_KEY is not configured.)` | Metered provider selected with no credential. The same shape appears for `smartystreets`. | Set the named variable. |
 | `Every provider failed (<provider>: upstream_status)` | The provider answered with an error status. Transient statuses were already retried. | Check the provider's status page and your quota. |
-| `Every provider failed (<provider>: malformed_payload)` | The provider answered 200 with a body that does not match its documented shape — an unparseable body, missing fields, non-finite coordinates, a coordinate outside its valid range (latitude beyond ±90 or longitude beyond ±180), or an undocumented SmartyStreets precision tier. | Usually transient or a provider-side change. If it persists, the provider's response format may have changed. |
+| `Every provider failed (<provider>: malformed_payload)` | The provider answered 200 with a body that does not match its documented shape — an unparseable body, a body of the wrong JSON type, missing fields, non-finite coordinates, a coordinate outside its valid range (latitude beyond ±90 or longitude beyond ±180), or an undocumented SmartyStreets precision tier. | Usually transient or a provider-side change. If it persists, the provider's response format may have changed. |
 | `Every provider failed (<provider>: unavailable)` | A failure this service could not classify. | Reproduce and check the provider directly. |
 | `Normalized address is missing required <fields> for a geocoding query.` | `geocodeAddress` was called directly with an incomplete `NormalizedAddress`. Unreachable through the HTTP endpoints, where validation runs first. | Pass all four of `street_norm`, `city_norm`, `state_norm`, `zip5`. |
 | `Processing exceeded the 30000 ms request deadline.` | The request hit the end-to-end deadline. Expected for large batches, since addresses are processed sequentially. | Split the batch. Results completed before the deadline are still in the response — see [Performance Characteristics](#performance-characteristics). |
@@ -1873,11 +1983,20 @@ That static server is a convenience, not a project dependency — nothing in `pa
 
 Two things worth knowing about the build. `jsdoc.json` sets `allowUnknownTags` to `false`, so a malformed or non-standard tag **fails the build** rather than passing silently; the documentation build is the only automated check on annotation quality here. And because the README is the generated home page, editing either `README.md` or `server.js` changes the output — re-run `npm run docs` after either.
 
-Two known limits of the generated copy and one maintenance rule that follows from them, all consequences of the default JSDoc template and none of them affecting this document as read in the repository or on GitHub:
+Two known limits of the generated copy, both consequences of the default JSDoc template, and both stated as measured rather than as expected:
 
-- This document's relative links — `server.js`, `geoaddress-50-csv.csv`, `package.json` — are written relative to the **repository root**, which is where the README lives. Rendered into `docs/api/index.html` they resolve relative to `docs/api/` instead and do not open. Read the repository copy to follow them.
-- On `docs/api/module-server.html`, backticks inside JSDoc comments appear as literal backtick characters rather than as inline code, because no Markdown plugin is configured — `jsdoc.json` is kept to the minimum key set. The text is unaffected; only its styling is.
-- **A new heading needs an explicit anchor, or links to it will work on GitHub and silently fail on the generated page.** The default template's Markdown renderer emits no heading identifiers of its own, so `#setup-instructions` has something to target only because `<a id="setup-instructions"></a>` precedes that heading in this file. Raw HTML anchors do survive the rendering, so every internal link in this document is carried by one: 41 internal link targets, 41 explicit anchors, none of them unresolved in `docs/api/index.html` after a build, and no anchor declared twice. GitHub generates heading identifiers itself, which is exactly what makes a missing anchor easy to miss — it breaks nothing you would notice in the repository copy.
+- **Relative links do not open on the generated page.** This document's relative links — `server.js`, `geoaddress-50-csv.csv`, `package.json`, `jsdoc.json`, `.env.example`, and the `docs/api/…` links in the [Code Walkthrough](#code-walkthrough) — are written relative to the **repository root**, which is where the README lives. Rendered into `docs/api/index.html` they resolve relative to `docs/api/` instead, so `server.js` becomes `docs/api/server.js` and 404s. Read the repository copy to follow the source links. For the two generated pages there is a direct substitution instead of a dead end, because they are siblings of the home page there: use `module-server.html#~<symbol>` and `server.js.html`, or the sidebar.
+- **Backticks inside JSDoc comments render literally.** On `docs/api/module-server.html` they appear as backtick characters rather than as inline code, because no Markdown plugin is configured — `jsdoc.json` is kept to the minimum key set. The text is unaffected; only its styling is.
+
+**In-document cross-references, by contrast, do work on the generated page** — a point worth stating because the mechanism is not obvious and is easy to break. The default template's Markdown renderer emits **no** heading identifiers of its own: every generated heading is a bare `<h2>` or `<h3>`. What makes `#setup-instructions` resolve is that this document writes its own `<a id="setup-instructions"></a>` immediately above the heading, and those literal anchors survive rendering. All 45 fragment targets in this document have one, verified against a fresh build, and they scroll in the browser. The consequence for anyone editing this file: **a new cross-reference needs a new anchor beside its heading.** A GitHub-style slug alone will jump on GitHub and do nothing here, silently.
+
+A third limit runs the other way, affecting the repository copy rather than the generated one. The eight `docs/api/…` links in this document have no target until `npm run docs` has produced the tree, and because `docs/api/` is git-ignored they never resolve on GitHub at all. A link checker run from the repository root reports exactly those eight and nothing else on a fresh clone:
+
+```bash
+npx --yes markdown-link-check@3.15.0 README.md
+```
+
+Run the documentation build first and it reports none — measured, on the tree as delivered. That command is an optional local check and deliberately not a project dependency, for the same `npx` reasons given above.
 
 ---
 
@@ -1892,7 +2011,7 @@ Two known limits of the generated copy and one maintenance rule that follows fro
 ├── package.json              # engines.node >=24.0.0, the start and docs scripts, jsdoc as the only dependency
 ├── jsdoc.json                # documentation build: source, destination, README home page, strict tag checking
 ├── .env.example              # the five configuration options, with empty values
-├── .gitignore                # excludes node_modules/ and docs/api/ - exactly two patterns, and NOT .env
+├── .gitignore                # excludes node_modules/ and docs/api/ - exactly two patterns, and NOT .env or package-lock.json
 ├── geoaddress-50-csv.csv     # 50 sample records - read-only reference, never modified
 └── docs/
     └── api/                  # generated by `npm run docs`, not committed

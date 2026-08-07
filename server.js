@@ -62,6 +62,28 @@ const DEFAULT_PORT = 8000;
 // Source: Technical Specification 6.3.2.5
 const REQUEST_TIMEOUT_MS = 30000;
 
+// How often Node sweeps incomplete requests looking for ones that have outlived
+// REQUEST_TIMEOUT_MS, applied to the http.Server as `connectionsCheckingInterval`. This is
+// not a second limit; it is the granularity at which the one limit above is enforced, and
+// it has to be set because the default granularity is coarser than the limit it enforces.
+//
+// The mechanism is a periodic sweep rather than a per-request timer, so a stalled request
+// is reaped at the first tick whose time already exceeds the request's age plus the
+// timeout - never earlier. Left at Node's 30000 ms default that makes the tick as long as
+// the timeout itself, and the effective bound becomes the half-open interval (30 s, 60 s]:
+// a request that stalls just after a tick survives that tick, is 30 s old only midway
+// through the next interval, and is therefore not reaped until the tick after that.
+// Measured before this value was set: a client sending one body byte every two seconds was
+// released at a request age of 59.99 s - 199.9 % of the documented limit - and always at
+// 60.00 s since the process began listening, which is the second tick and the proof of the
+// mechanism. At 5000 ms the bound is 30 s plus at most one tick, so the documented figure
+// is enforced to within 5 s while the sweep still costs one pass per five seconds.
+//
+// Nothing a client can observe changes: the response is still the `408 Request Timeout`
+// Node writes for itself, and no request that completes inside 30 s is affected.
+// Source: Technical Specification 6.3.2.5
+const TIMEOUT_SWEEP_INTERVAL_MS = 5000;
+
 // The end-to-end deadline for answering a request, enforced with an AbortSignal that
 // reaches every provider call, retry wait, and batch iteration: REQUEST_TIMEOUT_MS
 // bounds receiving the request, this bounds answering it. The same 30-second figure
@@ -1332,13 +1354,18 @@ function classifyGoogleStatus(status) {
  * the bound address or close it. The process writes nothing to standard output on
  * startup; confirm the service is live with a request to `/health`.
  *
- * One connection-level setting is applied, the one the specification states:
- * `requestTimeout` 30000 ms, the time allowed to receive a complete request. It is the only
- * transport setting this file passes, because the specification states this one limit and
- * no other, and adding a socket cap or a sweep interval of our own would change which
- * requests this service refuses and how. Node derives `headersTimeout` from it - both read
- * 30000 ms on the created server - and leaves every other setting at its own default;
- * `maxConnections` is therefore unset, so this process caps no number of sockets.
+ * **Two transport settings are applied, and together they express one limit.**
+ * `requestTimeout` is 30000 ms, the time allowed to receive a complete request, and it is
+ * the only *limit* the specification states. `connectionsCheckingInterval` is 5000 ms, and
+ * it is not a second limit but the granularity at which the first one is enforced: Node
+ * reaps an incomplete request during a periodic sweep, so the interval decides how much
+ * later than 30 s a stalled request may be released. Its own default is 30000 ms - as long
+ * as the timeout it enforces - which makes the effective bound (30 s, 60 s]; setting it to
+ * 5000 ms makes that bound (30 s, 35 s]. No status code, message, or response shape
+ * changes, and no request that completes inside 30 s is affected either way. Node derives
+ * `headersTimeout` from `requestTimeout` - both read 30000 ms on the created server - and
+ * every other setting is left at its own default; `maxConnections` is therefore unset, so
+ * this process caps no number of sockets.
  *
  * A failure to bind - another process holds the port, the address is unavailable - is
  * **not** raised by this call: `listen()` has been called when the server is returned but
@@ -1399,13 +1426,21 @@ function startServer(port) {
 
   const server = http.createServer(
     {
-      // Honors the specified 30-second request timeout without a WSGI server. It is the
-      // only transport setting this file passes; the specification states this one limit
-      // and no other. Node derives `headersTimeout` from it, so the header phase is
-      // bounded by the same 30 s without a second number being invented here - and when
-      // either expires the 408 Node writes is its own, not one sendJson authored.
+      // Honors the specified 30-second request timeout without a WSGI server. Node derives
+      // `headersTimeout` from it, so the header phase is bounded by the same 30 s without a
+      // second number being invented here - and when either expires the 408 Node writes is
+      // its own, not one sendJson authored.
       // Source: Technical Specification 6.3.2.5
-      requestTimeout: REQUEST_TIMEOUT_MS
+      requestTimeout: REQUEST_TIMEOUT_MS,
+
+      // Passed because `requestTimeout` alone does not deliver the figure above. Node
+      // enforces it by sweeping incomplete requests on this interval, and the interval's
+      // own default is the same 30000 ms - so a stalled request could survive one tick and
+      // be released only at the next, at up to 60 s. This is the enforcement granularity of
+      // the documented limit, not a limit of its own: it refuses nothing that 30 s does not
+      // already refuse, and it changes no emitted status, message, or shape.
+      // See TIMEOUT_SWEEP_INTERVAL_MS for the measurement that produced the value.
+      connectionsCheckingInterval: TIMEOUT_SWEEP_INTERVAL_MS
     },
     (req, res) => {
       // routeRequest is asynchronous. A rejected promise here would become an
@@ -3174,7 +3209,31 @@ function parseCsv(text, maxDataRows) {
   let physicalRows = 0;
   const rows = [];
   let fields = [];
+  // The pieces of the current field that have already been taken out of `text`, and the
+  // start of the run of characters that has not. A field is built by copying whole runs
+  // rather than one character at a time, and the reason is memory rather than speed.
+  //
+  // `field += text[index]` inside the loop below reads as the obvious way to accumulate a
+  // field, and it was what this tokenizer did. Each `+=` makes V8 allocate a cons-string
+  // node joining what was there to the one new character, so a field of n characters costs
+  // n nodes - roughly thirty bytes each - and they are all retained until something forces
+  // the rope flat. Measured on a contract-legal upload of 1000 rows carrying a 16 KiB
+  // quoted field each, 15.63 MiB of input, that came to **500 MB of heap for the tokenizer
+  // alone** and a peak working set of 757 MB, against a documented 512 MiB envelope; the
+  // byte-identical payload delivered as a JSON batch cost 167 MB, so the tokenizer was the
+  // whole of the difference. It also ran at 9 MiB/s and blocked the event loop for 1.7 s of
+  // the request's 2.6 s, which is why `/health` answered in seconds during large uploads.
+  //
+  // Copying runs instead allocates once per structural character - a comma, a quote, a row
+  // terminator - not once per character of content. A field that is one contiguous run,
+  // which is every field of this dataset's shape, becomes a single `String.prototype.slice`
+  // of the document: V8 represents that as a view onto the string it came from rather than
+  // as a copy, so a thousand field values share the one decoded document instead of each
+  // owning a rope. Same rows out, same messages, same offsets - only the allocation
+  // strategy differs.
+  // Source: geoaddress-50-csv.csv:L2
   let field = '';
+  let runStart = 0;
   let inQuotes = false;
   let index = 0;
   // Whether the field being built was introduced by a quote, and whether that quote has
@@ -3191,6 +3250,23 @@ function parseCsv(text, maxDataRows) {
 
   const rejectMalformed = (message) =>
     Object.assign(new Error(message), { status: 400 });
+
+  // Moves the characters from `runStart` up to `end` into the field being built. Nothing is
+  // allocated when the run is empty, which is the common case at a delimiter that directly
+  // follows another, and the first non-empty run of a field is taken as the field itself so
+  // that a single-run field is one view rather than a concatenation.
+  const takeRun = (end) => {
+    if (end > runStart) {
+      const run = text.slice(runStart, end);
+      field = field === '' ? run : field + run;
+    }
+  };
+
+  // Whether the field currently being built is still empty. Both halves are needed now that
+  // content can be sitting uncopied in `text`: `field` holds only the pieces already taken,
+  // so the field is empty when nothing has been taken AND the current run is zero-length,
+  // which is what `at === runStart` says.
+  const fieldIsEmpty = (at) => field === '' && at === runStart;
 
   const commitField = () => {
     fields.push(field);
@@ -3270,19 +3346,27 @@ function parseCsv(text, maxDataRows) {
 
     if (inQuotes) {
       if (character === '"') {
+        // The content between the last structural character and this quote is field
+        // content and is taken before the quote is interpreted, either way it goes.
+        takeRun(index);
         // RFC 4180 escapes a literal quote by doubling it, so "" inside a quoted
-        // field is one quote character rather than the end of the field.
+        // field is one quote character rather than the end of the field. The pair
+        // contributes exactly one character, and the run restarts after it - which is what
+        // makes an escaped quote the one place a field is built from more than one piece.
         if (text[index + 1] === '"') {
-          field += '"';
+          field = field === '' ? '"' : `${field}"`;
           index += 2;
+          runStart = index;
           continue;
         }
         inQuotes = false;
         quotedFieldClosed = true;
         index += 1;
+        runStart = index;
         continue;
       }
-      field += character;
+      // Ordinary content inside a quoted field, including commas and row terminators.
+      // It stays in the run and is copied in one piece when the field ends.
       index += 1;
       continue;
     }
@@ -3293,7 +3377,7 @@ function parseCsv(text, maxDataRows) {
       // eating the delimiters that follow: `ab"cd,Mansfield` silently became the single
       // field `abcd,Mansfield`, merging two columns and deleting the quote, with nothing
       // in the output to announce it.
-      if (field !== '' || quotedFieldClosed) {
+      if (!fieldIsEmpty(index) || quotedFieldClosed) {
         throw rejectMalformed(
           `Uploaded CSV has a stray double quote at offset ${index}. A quote may only open a field or be doubled inside one.`
         );
@@ -3302,16 +3386,22 @@ function parseCsv(text, maxDataRows) {
       fieldWasQuoted = true;
       quoteOpenedAt = index;
       index += 1;
+      // The opening quote is a delimiter rather than content, so the field's first run
+      // begins after it.
+      runStart = index;
       continue;
     }
 
     if (character === ',') {
+      takeRun(index);
       commitField();
       index += 1;
+      runStart = index;
       continue;
     }
 
     if (character === '\r' || character === '\n') {
+      takeRun(index);
       // The dataset is CRLF-terminated throughout, so a terminator is consumed here as a
       // row delimiter rather than being committed as field content: handling only \n
       // would leave the \r inside the last field of every row, an invisible control
@@ -3326,6 +3416,7 @@ function parseCsv(text, maxDataRows) {
       appendRow(fields);
       fields = [];
       index += 1;
+      runStart = index;
       continue;
     }
 
@@ -3337,7 +3428,7 @@ function parseCsv(text, maxDataRows) {
       );
     }
 
-    field += character;
+    // Ordinary content in an unquoted field: left in the run, copied when the field ends.
     index += 1;
   }
 
@@ -3350,6 +3441,10 @@ function parseCsv(text, maxDataRows) {
   if (inQuotes) {
     throw rejectMalformed(`Uploaded CSV ends inside a quoted field opened at offset ${quoteOpenedAt}.`);
   }
+
+  // Whatever remains after the last structural character belongs to the final field. The
+  // document ran out rather than delimiting it, so the run is closed here instead.
+  takeRun(text.length);
 
   // A file that does not end with a terminator still has a final row to emit.
   // `fieldWasQuoted` is part of the test because a document ending in a bare "" has an
@@ -3685,9 +3780,9 @@ async function geocodeWithNominatim(query, timeoutMs, signal) {
  * answered `ZERO_RESULTS`.
  * @throws {Error} With `errorType` `geocoding_error` and `retryable` false when
  * `GOOGLE_MAPS_API_KEY` is not set; otherwise when the request times out, the
- * provider answers with a non-2xx status, its body is not a JSON object, its payload
- * reports a status other than `OK` or `ZERO_RESULTS`, or the result lacks finite
- * `geometry.location` coordinates.
+ * provider answers with a non-2xx status, its body is not the documented JSON
+ * object, its payload reports a status other than `OK` or `ZERO_RESULTS`, or the
+ * result lacks finite `geometry.location` coordinates.
  * @example
  * // With GOOGLE_MAPS_API_KEY set in the process environment. The coordinates and the
  * // grade depend on the answer for the address, so they are not reproduced here:
@@ -3717,13 +3812,18 @@ async function geocodeWithGoogle(query, timeoutMs, signal) {
   // The status is reported without the request URL, which carries the API key.
   const payload = await readProviderJson(response, 'google', signal);
 
-  // The container is checked before `payload.status` is read, exactly as the other three
-  // adapters check theirs. A 200 answer carrying `application/json` and a body of
-  // literal `null` parses to `null`, and dereferencing that would raise a TypeError from
-  // inside this adapter instead of the classified provider error a caller can act on:
-  // `geocodeAddress` would report the provider as unavailable rather than naming the
-  // malformed payload that actually occurred.
-  if (payload === null || typeof payload !== 'object') {
+  // The container is checked before `status` is read, as it is in the three sibling
+  // adapters. `readProviderJson` hands back whatever JSON arrived, and `null` is valid
+  // JSON: dereferencing it raises a `TypeError` this module did not construct, which the
+  // disclosure boundary can only reduce to `unavailable` - the token reserved for a
+  // failure this service could not classify. A provider that answered with the wrong
+  // shape would then be reported as an unexplained internal fault, and the same input
+  // class would be diagnosed one way here and another for every other provider. An array
+  // is refused for the same reason rather than allowed to fall through as a body with no
+  // `status`: the Geocoding API documents a JSON object, so anything else is a payload
+  // this adapter cannot read.
+  // Source: Technical Specification 6.3.4.5
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
     throw createProviderError('google', 'malformed_payload', 'google answered with a body that is not an object.');
   }
 
